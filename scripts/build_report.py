@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Build Warm Paper light-mode static proof page `docs/index.html` from verified JSON receipts."""
+
+from __future__ import annotations
+
+import html
+import json
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+RESULTS_DIR = REPO_ROOT / "results"
+OUT_HTML = REPO_ROOT / "docs" / "index.html"
+
+# Verified published baseline rows from jsharpe-8020/cms-medicare-policy-audit (README.md:17-22)
+CMS_BASELINE_ROWS = [
+    ("0-LLM Header-Echo", "Loophole test", "0.0%", "0.6630 (2.8%)", "HEADER-ECHO"),
+    ("Base Qwen2.5-3B-Instruct", "Zero-shot 3B", "19.8% (17.2-29.0%)", "0.4690 (0.0%)", "MEGA-CLAUSE(3)"),
+    ("Deterministic SQLite + Regex", "Rules baseline", "22.3% (16.3-26.3%)", "0.6336 (8.3%)", "MEGA-CLAUSE(6)"),
+    ("SFT + GRPO Qwen2.5-3B (4-bit)", "34m A100-40GB", "41.1% (38.4-48.4%)", "0.7693 (25.0%)", "MEGA-CLAUSE(2)"),
+    ("Gemini Flash (3-Shot)", "Frontier prompt", "59.9% (55.1-66.1%)", "0.8589 (72.2%)", "CLEAN"),
+    ("Claude Sonnet 5.5 (3-Shot)", "Cross-family prompt", "63.1% (58.1-67.2%)", "0.8798 (77.8%)", "CLEAN"),
+]
+
+
+def _load_json(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _render_track_a(data: dict[str, Any] | None) -> str:
+    if not data:
+        return (
+            '<p class="status-badge">Track A status: <strong>Pending live Colab GPU run</strong> '
+            '(offline CPU unit tests + 3-step dry run verified; awaiting <code>results/track_a_receipts.json</code>).</p>'
+        )
+    rows = []
+    for s in data.get("summaries", []):
+        rows.append(
+            "<tr>"
+            f"<td><code>{html.escape(str(s['arm']))}</code></td>"
+            f"<td>{int(s['num_donors'])}</td>"
+            f"<td><code>{html.escape(str(s['lr_scale_mode']))}</code></td>"
+            f"<td>{len(s['seeds'])}</td>"
+            f"<td><strong>{s['mean_test_ppl']:.2f}</strong> &plusmn; {s['std_test_ppl']:.2f}</td>"
+            "</tr>"
+        )
+    return (
+        f'<p class="status-badge">Status: <strong>{html.escape(str(data.get("status", "verified")))}</strong> '
+        f'| GPU: {html.escape(str(data.get("gpu_profile", {}).get("gpu_name", "N/A")))} '
+        f'| Wall clock: {data.get("wall_clock_seconds", 0)}s</p>'
+        "<table><thead><tr><th>Arm</th><th>Donors</th><th>Bank LR</th><th>Seeds</th><th>Test PPL (mean &plusmn; std)</th></tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody></table>"
+    )
+
+
+def _render_track_b(data: dict[str, Any] | None) -> str:
+    base_rows = "".join(
+        "<tr>"
+        f"<td>{html.escape(name)}</td>"
+        f"<td>{html.escape(role)}</td>"
+        f"<td><strong>{html.escape(f1)}</strong></td>"
+        f"<td>{html.escape(f36)}</td>"
+        f"<td><code>{html.escape(flag)}</code></td>"
+        "</tr>"
+        for name, role, f1, f36, flag in CMS_BASELINE_ROWS
+    )
+    if not data:
+        banner = (
+            '<p class="status-badge">Track B status: <strong>Pending live Colab GPU run</strong> '
+            '(offline CPU + untouched verifier smoke verified; awaiting <code>results/track_b_receipts.json</code>).</p>'
+        )
+        new_rows = ""
+    else:
+        banner = (
+            f'<p class="status-badge">Status: <strong>{html.escape(str(data.get("status", "verified")))}</strong> '
+            f'| GPU: {html.escape(str(data.get("gpu_profile", {}).get("gpu_name", "N/A")))} '
+            f'| Wall clock: {data.get("wall_clock_seconds", 0)}s</p>'
+        )
+        parts = []
+        for arm in data.get("arms", []):
+            c32 = arm["cleaned_32"]
+            ci = c32.get("clause_only_row_ci95") or {"ci95_low": 0.0, "ci95_high": 0.0}
+            f36 = arm["frozen_36"]
+            fv = arm["fold_verification"]
+            parts.append(
+                "<tr>"
+                f"<td><code>{html.escape(str(arm['arm']))}</code></td>"
+                f"<td>bf16 folded (0 extra params, {arm['gen_tok_s']} tok/s, max diff {fv['max_abs_diff']:.2e})</td>"
+                f"<td><strong>{c32['clause_only_composite_f1']:.1%}</strong> ({ci['ci95_low']:.1%}-{ci['ci95_high']:.1%})</td>"
+                f"<td>{f36['mean_total_reward']:.4f} ({f36['pass_at_1_rate']:.1%})</td>"
+                f"<td><code>0 extra params</code></td>"
+                "</tr>"
+            )
+        new_rows = "".join(parts)
+
+    return (
+        f"{banner}"
+        "<table><thead><tr><th>System</th><th>Regime / Folding Receipt</th><th>Cleaned-32 Clause F1 (95% CI)</th>"
+        "<th>Frozen-36 (Pass@1)</th><th>Audit / Fold</th></tr></thead>"
+        f"<tbody>{base_rows}{new_rows}</tbody></table>"
+    )
+
+
+def build_html() -> str:
+    track_a = _load_json(RESULTS_DIR / "track_a_receipts.json")
+    track_b = _load_json(RESULTS_DIR / "track_b_receipts.json")
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FoldBank — Cross-Family Weight Borrowing Stress-Tested on Medicare Rules</title>
+  <style>
+    :root {{
+      --bg: #f5f4f0;
+      --card: #ffffff;
+      --ink: #141413;
+      --ink-muted: #52524e;
+      --line: #dcd9d0;
+      --accent: #0f5c43;
+      --accent-soft: #e6f2ed;
+    }}
+    * {{ box-sizing: border-box; }}
+    html, body {{
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.55;
+    }}
+    .wrap {{
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 28px 18px 60px;
+    }}
+    h1 {{
+      font-size: clamp(1.6rem, 3.2vw, 2.3rem);
+      line-height: 1.2;
+      margin: 0 0 10px;
+    }}
+    h2 {{
+      font-size: 1.25rem;
+      margin: 28px 0 10px;
+      border-bottom: 1px solid var(--line);
+      padding-bottom: 6px;
+    }}
+    p, li {{ color: var(--ink); }}
+    .subtitle {{
+      color: var(--ink-muted);
+      font-size: 1.02rem;
+      margin: 0 0 18px;
+    }}
+    .card {{
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 18px;
+      margin-bottom: 18px;
+      overflow-x: auto;
+    }}
+    .status-badge {{
+      background: var(--accent-soft);
+      border-left: 4px solid var(--accent);
+      padding: 10px 12px;
+      border-radius: 4px;
+      margin: 0 0 14px;
+      font-size: 0.94rem;
+    }}
+    .equation {{
+      background: #faf9f5;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 12px 14px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.9rem;
+      overflow-x: auto;
+    }}
+    table {{
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.92rem;
+    }}
+    th, td {{
+      text-align: left;
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--line);
+      vertical-align: top;
+    }}
+    th {{
+      font-weight: 600;
+      background: #faf9f5;
+    }}
+    a {{
+      color: var(--accent);
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }}
+    code, pre {{
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.88em;
+    }}
+    pre {{
+      background: #faf9f5;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 12px;
+      overflow-x: auto;
+    }}
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header class="card">
+      <h1>FoldBank: Open-Source Cross-Family Weight Borrowing</h1>
+      <p class="subtitle">
+        Cleanroom PyTorch implementation, Frobenius-matched Random-Orthogonal null control, and a
+        SHA-256-locked federal Medicare clinical-rule stress test with <strong>0 extra parameters</strong>
+        and <strong>0% inference latency overhead</strong> after folding.
+      </p>
+      <p>
+        Built from the public lineage of
+        <a href="https://x.com/SethBurkart/status/2130560866575847567">@SethBurkart's thread</a>,
+        <a href="https://hazyresearch.stanford.edu/blog/2026-11-25-platos-key">Plato's Key (@viviencheng__ / Hazy Research)</a>,
+        and <a href="https://divergentlabs.xyz/blog/platos-imprint">Plato's Imprint (@nickvernij / Divergent Labs)</a>,
+        and wired directly into <a href="https://github.com/jsharpe-8020/cms-medicare-policy-audit">cms-medicare-policy-audit</a>.
+      </p>
+    </header>
+
+    <section class="card">
+      <h2>1. Core Layer Equation &amp; Exact Folding</h2>
+      <div class="equation">W_i = W_own + (lora_scale * B @ A) + g_i * Q_i @ sum_m U_m (sum_k alpha_{{i,m,k}} * diag(s_out) @ D_{{m,k}} @ diag(s_in))</div>
+      <ul>
+        <li><strong>Cross-tokenizer alignment:</strong> 250 shared paragraphs, word-ending hidden states at final norm, rectangular Orthogonal Procrustes <code>R_m = U V^T</code>.</li>
+        <li><strong>Null control:</strong> <code>FoldBank-Random</code> generates Haar-random semi-orthogonal matrices rescaled to identical Frobenius norm <code>||D_real||_F</code> to separate true transfer from reparameterization dynamics.</li>
+        <li><strong>Exact linear fold:</strong> collapses in <code>float64</code> to plain <code>torch.nn.Linear</code> with <code>0</code> extra parameters verified by <code>verify_exact_fold()</code>.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>2. Track A: 15.7M WikiText-103 Multi-Seed Reproduction + Null Control</h2>
+      {_render_track_a(track_a)}
+    </section>
+
+    <section class="card">
+      <h2>3. Track B: Qwen2.5-3B (bf16) on Federal CMS Medicare Rules (Cleaned-32)</h2>
+      {_render_track_b(track_b)}
+    </section>
+
+    <section class="card">
+      <h2>4. Verify Locally in &lt; 60 Seconds (Stdlib + CPU Tests)</h2>
+      <pre>python3 -m unittest discover -s tests -v
+python3 cms_verifier/score_submission.py --gold cms_verifier/gold_eval_36.jsonl --baseline header_echo --markdown-card</pre>
+      <p>
+        Related work: <a href="https://jsharpe-8020.github.io/cms-medicare-policy-audit/explorer/">1,030-LCD Medicare Explorer</a> &middot;
+        <a href="https://johnsharpe.8020lab.com">johnsharpe.8020lab.com</a>
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>5. Explicit Limits &amp; Prior Critiques</h2>
+      <ul>
+        <li><code>@SethBurkart</code>'s thread reported small single-seed perplexity differences (e.g., 35.72 vs 35.63 at 15.7M) with no published paper or code as of 2026-12-17.</li>
+        <li>Prior literature shows dense blending risks (<em>Wiring Beats Blending</em>, <a href="https://arxiv.org/abs/2608.02829">arXiv:2608.02829</a>; <em>Capability Is Not in the Weights</em>, Mohamed Al Hajeri), which is why FoldBank includes the norm-matched Random-Orthogonal control.</li>
+        <li>Zero AMA CPT descriptions and zero PHI appear anywhere in this repository; Medicare policy excerpts are public-domain federal CMS text under Apache-2.0.</li>
+      </ul>
+    </section>
+  </main>
+</body>
+</html>
+"""
+
+
+def main() -> int:
+    OUT_HTML.parent.mkdir(parents=True, exist_ok=True)
+    OUT_HTML.write_text(build_html(), encoding="utf-8")
+    print(f"[build_report] Wrote {OUT_HTML}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

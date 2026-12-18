@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.safetensors
+*.bin
+*.pt
+*.pth
+dist/
+.pytest_cache/
+.DS_Store
+donor_bank/
+checkpoints/
+colab_launch_status.md
