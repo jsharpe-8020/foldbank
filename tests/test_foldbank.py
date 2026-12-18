@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import copy
+import json
 import re
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,6 +30,7 @@ from foldbank import (
     project_donor_linear_weights,
     project_weight_matrix,
     save_donor_bank_safetensors,
+    set_eval_weight_cache,
     verify_exact_fold,
     word_ending_token_indices,
 )
@@ -128,6 +132,9 @@ class TestFoldBank(unittest.TestCase):
                 self.assertTrue(receipt["exact_fold_pass"])
                 self.assertEqual(receipt["extra_params_after_fold"], 0)
                 self.assertLess(receipt["max_abs_diff"], atol)
+                if dtype == torch.float32:
+                    # Eval-mode float64 weight path must match folded float32 to tight fp32 precision
+                    self.assertLess(receipt["max_abs_diff"], 1e-6)
 
     def test_lr_scaling_inv_m_vs_fixed(self) -> None:
         torch.manual_seed(2)
@@ -228,6 +235,63 @@ class TestFoldBank(unittest.TestCase):
         x = torch.randn((2048, 8), dtype=torch.float64)
         diff = (omap.apply_left(x) - q1 @ x).abs().max().item()
         self.assertLess(diff, 1e-6)
+
+    def test_eval_weight_cache_matches_uncached(self) -> None:
+        torch.manual_seed(19)
+        model = nn.Sequential(nn.Linear(24, 24, bias=True, dtype=torch.float32))
+        donors = [{"0": torch.randn((24, 24), dtype=torch.float32)} for _ in range(2)]
+        attach_foldbank(model, donors, FoldBankConfig(target_modules=("0",), lora_r=4, lora_alpha=16))
+        wrapped: FoldBankLinear = model[0]  # type: ignore[assignment]
+        with torch.no_grad():
+            wrapped.alpha.uniform_(-0.4, 0.4)
+            wrapped.lora_B.uniform_(-0.2, 0.2)
+
+        model.eval()
+        x = torch.randn((3, 24), dtype=torch.float32)
+        with torch.no_grad():
+            uncached_out = model(x)
+            set_eval_weight_cache(model, True)
+            self.assertIsNotNone(wrapped._cached_eval_weight)
+            cached_out = model(x)
+            set_eval_weight_cache(model, False)
+            self.assertIsNone(wrapped._cached_eval_weight)
+
+        self.assertEqual((uncached_out - cached_out).abs().max().item(), 0.0)
+
+    def test_track_b_verifier_json_schema(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        verifier = repo_root / "cms_verifier" / "score_submission.py"
+        gold = repo_root / "cms_verifier" / "gold_eval_36.jsonl"
+        with tempfile.TemporaryDirectory() as td:
+            out_json = Path(td) / "verifier.json"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(verifier),
+                    "--gold",
+                    str(gold),
+                    "--baseline",
+                    "header_echo",
+                    "--out",
+                    str(out_json),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+
+        for key in (
+            "headline_cleaned_32_strict",
+            "headline_cleaned_32_fence_stripped",
+            "cleaned_32_by_stratum_fence_stripped",
+            "frozen_36_strict",
+            "integrity_locks",
+        ):
+            self.assertIn(key, data)
+        for metric_key in ("clause_only_composite_f1", "clause_only_row_ci95", "mean_total_reward", "pass_at_1_rate"):
+            self.assertIn(metric_key, data["headline_cleaned_32_strict"])
+            self.assertIn(metric_key, data["frozen_36_strict"])
 
 
 if __name__ == "__main__":

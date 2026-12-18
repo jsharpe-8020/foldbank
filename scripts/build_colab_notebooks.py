@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Package foldbank bundle and generate zero-OAuth self-contained Colab notebooks in dist/."""
+
+from __future__ import annotations
+
+import ast
+import base64
+import json
+import zipfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DIST_DIR = REPO_ROOT / "dist"
+BUNDLE_PATH = DIST_DIR / "foldbank_colab_bundle.zip"
+
+
+def build_bundle() -> bytes:
+    DIST_DIR.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(BUNDLE_PATH, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for p in sorted(REPO_ROOT.rglob("*")):
+            if not p.is_file():
+                continue
+            if any(part in {".git", ".venv", "dist", "__pycache__", "results"} for part in p.parts):
+                continue
+            if p.suffix in {".safetensors", ".bin", ".pt", ".pth", ".pyc"}:
+                continue
+            zf.write(p, p.relative_to(REPO_ROOT))
+    return BUNDLE_PATH.read_bytes()
+
+
+def _make_notebook(title: str, description: str, bundle_b64: str, runner_cmd: list[str], out_zip: str) -> dict:
+    chunks = [bundle_b64[i : i + 100] for i in range(0, len(bundle_b64), 100)]
+    b64_expr = "(\n" + "\n".join(f"    {c!r}" for c in chunks) + "\n)"
+
+    code = f"""import base64
+import os
+import subprocess
+import sys
+import time
+import traceback
+import zipfile
+from pathlib import Path
+
+from google.colab import files, runtime
+
+BUNDLE_B64 = {b64_expr}
+WORK = Path('/content/foldbank')
+RESULTS_DIR = Path('/content/foldbank_work/results')
+OUT_ZIP = Path('{out_zip}')
+LOG_PATH = Path('/content/run.log')
+
+
+def _stream_cmd(cmd_args, log_fh):
+    env = {{**os.environ, 'PYTHONUNBUFFERED': '1'}}
+    proc = subprocess.Popen(
+        cmd_args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        env=env,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end='', flush=True)
+        log_fh.write(line)
+        log_fh.flush()
+    rc = proc.wait()
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd_args)
+
+
+try:
+    WORK.mkdir(parents=True, exist_ok=True)
+    zip_path = Path('/content/foldbank_bundle.zip')
+    zip_path.write_bytes(base64.b64decode(BUNDLE_B64))
+    with zipfile.ZipFile(zip_path, 'r') as zf:
+        zf.extractall(WORK)
+
+    with LOG_PATH.open('w', encoding='utf-8') as log_fh:
+        _stream_cmd([sys.executable, '-m', 'pip', 'install', '-q', 'datasets', 'safetensors', 'transformers'], log_fh)
+        _stream_cmd([sys.executable, *{runner_cmd!r}], log_fh)
+
+    if RESULTS_DIR.exists():
+        with zipfile.ZipFile(OUT_ZIP, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            for item in sorted(RESULTS_DIR.rglob('*')):
+                if item.is_file():
+                    zf.write(item, item.relative_to(RESULTS_DIR))
+        print('Saved results archive:', OUT_ZIP, OUT_ZIP.stat().st_size, 'bytes', flush=True)
+        try:
+            files.download(str(OUT_ZIP))
+            time.sleep(15)
+        except Exception as dl_exc:
+            print('Note: browser download skipped:', dl_exc, flush=True)
+except Exception:
+    traceback.print_exc()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    try:
+        files.download(str(LOG_PATH))
+        time.sleep(10)
+    except Exception:
+        pass
+    time.sleep(5)
+    raise
+finally:
+    sys.stdout.flush()
+    sys.stderr.flush()
+    time.sleep(3)
+    runtime.unassign()
+"""
+    ast.parse(code, filename=title)
+    return {
+        "cells": [
+            {"cell_type": "markdown", "metadata": {}, "source": [f"# {title}\n", "\n", f"{description}\n"]},
+            {
+                "cell_type": "code",
+                "execution_count": None,
+                "metadata": {},
+                "outputs": [],
+                "source": [line + "\n" for line in code.splitlines()],
+            },
+        ],
+        "metadata": {
+            "accelerator": "GPU",
+            "colab": {"gpuType": "A100", "provenance": []},
+            "kernelspec": {"display_name": "Python 3", "name": "python3"},
+            "language_info": {"name": "python"},
+        },
+        "nbformat": 4,
+        "nbformat_minor": 4,
+    }
+
+
+def main() -> int:
+    raw_zip = build_bundle()
+    b64 = base64.b64encode(raw_zip).decode("ascii")
+
+    nb_a = _make_notebook(
+        title="FoldBank Track A (Zero-OAuth Self-Contained)",
+        description="Streams live output into cell, runs Gate 2 20-step verification + full 15.7M WikiText-103 3-seed matrix with Random-Orthogonal null control, prints JSON receipt, downloads results zip, and unassigns GPU runtime.",
+        bundle_b64=b64,
+        runner_cmd=[
+            "/content/foldbank/colab/run_track_a.py",
+            "--work-dir",
+            "/content/foldbank_work",
+            "--gate2-first",
+            "--no-mount",
+            "--no-unassign",
+        ],
+        out_zip="/content/track_a_results.zip",
+    )
+    nb_b = _make_notebook(
+        title="FoldBank Track B (Zero-OAuth Self-Contained)",
+        description="Streams live output into cell, runs Qwen2.5-3B (bf16) + FoldBank on SHA-256-locked CMS Medicare rules, folds all arms to 0 extra parameters, scores via untouched verifier, prints JSON receipt, downloads results zip, and unassigns GPU runtime.",
+        bundle_b64=b64,
+        runner_cmd=[
+            "/content/foldbank/colab/run_track_b.py",
+            "--work-dir",
+            "/content/foldbank_work",
+            "--sft-steps",
+            "120",
+            "--grpo-steps",
+            "40",
+            "--no-mount",
+            "--no-unassign",
+        ],
+        out_zip="/content/track_b_results.zip",
+    )
+
+    out_a = DIST_DIR / "track_a_selfcontained.ipynb"
+    out_b = DIST_DIR / "track_b_selfcontained.ipynb"
+    out_a.write_text(json.dumps(nb_a, indent=2), encoding="utf-8")
+    out_b.write_text(json.dumps(nb_b, indent=2), encoding="utf-8")
+    print(f"Built {BUNDLE_PATH} ({len(raw_zip)} bytes)")
+    print(f"Built {out_a} ({out_a.stat().st_size} bytes)")
+    print(f"Built {out_b} ({out_b.stat().st_size} bytes)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

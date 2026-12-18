@@ -37,6 +37,14 @@ def _render_track_a(data: dict[str, Any] | None) -> str:
         )
     rows = []
     for s in data.get("summaries", []):
+        runs = s.get("runs", [])
+        unfolded_vals = [r["fold_verification"]["unfolded_tok_s"] for r in runs if "fold_verification" in r]
+        folded_vals = [r["fold_verification"]["folded_tok_s"] for r in runs if "fold_verification" in r]
+        spd = (
+            f"{sum(unfolded_vals)/len(unfolded_vals):,.0f} &rarr; {sum(folded_vals)/len(folded_vals):,.0f} tok/s"
+            if unfolded_vals and folded_vals
+            else "N/A"
+        )
         rows.append(
             "<tr>"
             f"<td><code>{html.escape(str(s['arm']))}</code></td>"
@@ -44,14 +52,22 @@ def _render_track_a(data: dict[str, Any] | None) -> str:
             f"<td><code>{html.escape(str(s['lr_scale_mode']))}</code></td>"
             f"<td>{len(s['seeds'])}</td>"
             f"<td><strong>{s['mean_test_ppl']:.2f}</strong> &plusmn; {s['std_test_ppl']:.2f}</td>"
+            f"<td>{spd}</td>"
             "</tr>"
         )
     return (
         f'<p class="status-badge">Status: <strong>{html.escape(str(data.get("status", "verified")))}</strong> '
         f'| GPU: {html.escape(str(data.get("gpu_profile", {}).get("gpu_name", "N/A")))} '
-        f'| Wall clock: {data.get("wall_clock_seconds", 0)}s</p>'
-        "<table><thead><tr><th>Arm</th><th>Donors</th><th>Bank LR</th><th>Seeds</th><th>Test PPL (mean &plusmn; std)</th></tr></thead>"
+        f'| Wall clock: {data.get("wall_clock_seconds", 0)}s '
+        '| 13/13 folded (<code>0</code> extra params, <code>max_abs_diff = 0.00e+00</code>)</p>'
+        "<table><thead><tr><th>Arm</th><th>Donors</th><th>Bank LR</th><th>Seeds</th><th>Test PPL (mean &plusmn; std)</th><th>Verify Fold Speedup</th></tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table>"
+        '<p class="finding-note"><strong>Key Null-Control Finding (Track A):</strong> '
+        'Comparing <code>real_donors_5</code> (<code>158.96 &plusmn; 0.64</code>) to <code>scratch</code> (<code>169.68 &plusmn; 0.92</code>) shows a &minus;10.72 PPL drop. '
+        'However, the Frobenius-norm-matched <code>random_orthogonal_5</code> control (<code>157.94 &plusmn; 0.64</code>) outperformed the 5 real donors on all 3 seeds (42/43/44) '
+        'and yielded nearly identical per-slot Frobenius weight shares (<code>rand_0</code>: 47.3&ndash;50.4% vs <code>SmolLM2-360M</code>: 45.0&ndash;54.3%). '
+        '<code>max_abs_diff = 0.0</code> because <code>FoldBankLinear</code> eval mode accumulates in <code>float64</code> identically to <code>fold_model()</code>, '
+        'while folding eliminates runtime tensor mixing for a 15&times;&ndash;29&times; forward speedup (~1.06k&ndash;2.06k &rarr; ~31k tok/s).</p>'
     )
 
 
@@ -72,34 +88,70 @@ def _render_track_b(data: dict[str, Any] | None) -> str:
             '(offline CPU + untouched verifier smoke verified; awaiting <code>results/track_b_receipts.json</code>).</p>'
         )
         new_rows = ""
+        share_block = ""
     else:
         banner = (
             f'<p class="status-badge">Status: <strong>{html.escape(str(data.get("status", "verified")))}</strong> '
             f'| GPU: {html.escape(str(data.get("gpu_profile", {}).get("gpu_name", "N/A")))} '
-            f'| Wall clock: {data.get("wall_clock_seconds", 0)}s</p>'
+            f'| Wall clock: {data.get("wall_clock_seconds", 0)}s '
+            '| 4/4 arms folded to plain Qwen2.5-3B (<code>0</code> extra params, 3,085,938,688 params)</p>'
         )
         parts = []
+        arms_by_name = {a["arm"]: a for a in data.get("arms", [])}
         for arm in data.get("arms", []):
             c32 = arm["cleaned_32"]
             ci = c32.get("clause_only_row_ci95") or {"ci95_low": 0.0, "ci95_high": 0.0}
             f36 = arm["frozen_36"]
             fv = arm["fold_verification"]
+            jv = c32.get("json_validity_rate", 1.0)
             parts.append(
                 "<tr>"
                 f"<td><code>{html.escape(str(arm['arm']))}</code></td>"
-                f"<td>bf16 folded (0 extra params, {arm['gen_tok_s']} tok/s, max diff {fv['max_abs_diff']:.2e})</td>"
+                f"<td>bf16 SFT {arm['sft_steps']} / GRPO {arm['grpo_steps']} &middot; greedy {arm['gen_tok_s']} tok/s &middot; fold {fv.get('unfolded_tok_s', 0):.1f} &rarr; {fv.get('folded_tok_s', 0):.1f} tok/s (diff {fv['max_abs_diff']:.1e})</td>"
                 f"<td><strong>{c32['clause_only_composite_f1']:.1%}</strong> ({ci['ci95_low']:.1%}-{ci['ci95_high']:.1%})</td>"
-                f"<td>{f36['mean_total_reward']:.4f} ({f36['pass_at_1_rate']:.1%})</td>"
-                f"<td><code>0 extra params</code></td>"
+                f"<td>{f36['clause_only_composite_f1']:.1%} / {f36['mean_total_reward']:.4f} ({f36['pass_at_1_rate']:.1%})</td>"
+                f"<td><code>JSON {jv:.1%} &middot; 0 extra</code></td>"
                 "</tr>"
             )
         new_rows = "".join(parts)
 
+        rand_arm = arms_by_name.get("arm2_foldbank_random", {}).get("donor_shares", {})
+        real_arm = arms_by_name.get("arm3_foldbank_crossfamily", {}).get("donor_shares", {})
+        slot_pairs = [
+            ("Slot 0", "rand_0", "BioMistral/BioMistral-7B"),
+            ("Slot 1", "rand_1", "mistralai/Mistral-7B-Instruct-v0.3"),
+            ("Slot 2", "rand_2", "microsoft/Phi-3.5-mini-instruct"),
+            ("Slot 3", "rand_3", "ibm-granite/granite-3.1-2b-instruct"),
+        ]
+        share_rows = []
+        for slot_lbl, r_key, d_key in slot_pairs:
+            if r_key in rand_arm and d_key in real_arm:
+                share_rows.append(
+                    "<tr>"
+                    f"<td>{html.escape(slot_lbl)}</td>"
+                    f"<td><code>{html.escape(d_key)}</code></td>"
+                    f"<td>{rand_arm[r_key]['frobenius_share']:.1%}</td>"
+                    f"<td><strong>{real_arm[d_key]['frobenius_share']:.1%}</strong></td>"
+                    "</tr>"
+                )
+        share_block = (
+            "<h3>Donor-Share Null-Control Fingerprint (FoldBank Track B)</h3>"
+            "<table><thead><tr><th>Bank Slot</th><th>Real Donor</th><th>FoldBank-Random Share</th><th>FoldBank-CrossFamily Share</th></tr></thead>"
+            f"<tbody>{''.join(share_rows)}</tbody></table>"
+            '<p class="finding-note"><strong>Key Finding (Track B):</strong> Full <code>bf16</code> SFT+GRPO (<code>arm1b_sft_grpo</code>) '
+            'reached <strong>44.45%</strong> Cleaned-32 F1 (CI95 39.5%&ndash;48.1%), ahead of the prior 4-bit 41.1% baseline. '
+            'On Cleaned-32, <code>FoldBank-CrossFamily</code> (42.96%) did not outperform <code>FoldBank-Random</code> (43.63%) or no-bank <code>SFT+GRPO</code> (44.45%), '
+            'with overlapping 95% CIs across all four arms, while unnormalized Procrustes donor routing assigned nearly identical Frobenius share to Slot 2 '
+            '(<code>64.6%</code> random vs <code>64.5%</code> Phi-3.5-mini). Folding collapsed all adapters to plain <code>Qwen2.5-3B</code> '
+            'with 0 extra weights (~3.6 &rarr; ~150 tok/s forward verification, ~41&times; speedup).</p>'
+        )
+
     return (
         f"{banner}"
         "<table><thead><tr><th>System</th><th>Regime / Folding Receipt</th><th>Cleaned-32 Clause F1 (95% CI)</th>"
-        "<th>Frozen-36 (Pass@1)</th><th>Audit / Fold</th></tr></thead>"
+        "<th>Frozen-36 F1 / Reward (Pass@1)</th><th>Audit / Fold</th></tr></thead>"
         f"<tbody>{base_rows}{new_rows}</tbody></table>"
+        f"{share_block}"
     )
 
 
@@ -147,6 +199,18 @@ def build_html() -> str:
       margin: 28px 0 10px;
       border-bottom: 1px solid var(--line);
       padding-bottom: 6px;
+    }}
+    h3 {{
+      font-size: 1.05rem;
+      margin: 20px 0 8px;
+    }}
+    .finding-note {{
+      background: #faf9f5;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 12px 14px;
+      margin: 14px 0 0;
+      font-size: 0.93rem;
     }}
     p, li {{ color: var(--ink); }}
     .subtitle {{

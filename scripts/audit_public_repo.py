@@ -62,6 +62,11 @@ def main() -> int:
                     for d_name in run.get("donor_shares", {}):
                         if "/" in d_name and d_name not in donors_md:
                             failures.append(f"Donor {d_name} missing from DONORS.md")
+        if "arms" in data:
+            for arm in data["arms"]:
+                for d_name in arm.get("donor_shares", {}):
+                    if "/" in d_name and d_name not in donors_md:
+                        failures.append(f"Donor {d_name} missing from DONORS.md")
 
     # Verify no forbidden files tracked by git
     tracked = subprocess.run(

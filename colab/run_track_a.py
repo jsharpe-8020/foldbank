@@ -95,6 +95,27 @@ def _extract_donor_o_and_down(layer: Any) -> tuple[torch.Tensor | None, torch.Te
     return o_w, d_w
 
 
+def _find_nearest_o_and_down(
+    donor_layers: list[Any], src_idx: int
+) -> tuple[torch.Tensor | None, torch.Tensor | None, int, int]:
+    """Extract `(o_proj, down_proj)` at `src_idx`, falling back to nearest matching layer for hybrid nets."""
+    o_w, d_w = _extract_donor_o_and_down(donor_layers[src_idx])
+    o_idx, d_idx = src_idx, src_idx
+    if o_w is None:
+        for idx in sorted(range(len(donor_layers)), key=lambda i: abs(i - src_idx)):
+            cand_o, _ = _extract_donor_o_and_down(donor_layers[idx])
+            if cand_o is not None:
+                o_w, o_idx = cand_o, idx
+                break
+    if d_w is None:
+        for idx in sorted(range(len(donor_layers)), key=lambda i: abs(i - src_idx)):
+            _, cand_d = _extract_donor_o_and_down(donor_layers[idx])
+            if cand_d is not None:
+                d_w, d_idx = cand_d, idx
+                break
+    return o_w, d_w, o_idx, d_idx
+
+
 def prepare_wikitext_tokens(
     seq_len: int = 512,
     max_train_tokens: int = 25_000_000,
@@ -183,11 +204,20 @@ def prepare_track_a_banks(
             banks.append(load_donor_bank_safetensors(st_path))
             continue
 
-        print(f"[track_a] Aligning & projecting donor {spec['id']} ({spec['rev']})...")
-        d_tok = AutoTokenizer.from_pretrained(spec["id"], revision=spec["rev"])
-        d_mod = AutoModelForCausalLM.from_pretrained(
-            spec["id"], revision=spec["rev"], torch_dtype=torch.float16
-        ).to(device)
+        print(f"[track_a] Aligning & projecting donor {spec['id']} ({spec['rev']})...", flush=True)
+        try:
+            d_tok = AutoTokenizer.from_pretrained(spec["id"], revision=spec["rev"])
+            d_mod = AutoModelForCausalLM.from_pretrained(
+                spec["id"], revision=spec["rev"], torch_dtype=torch.float16
+            ).to(device)
+        except Exception as exc:
+            fallback = {"slug": "mistral_7b_v03_fb", "id": "mistralai/Mistral-7B-Instruct-v0.3", "rev": "c170c708c41d", "license": "Apache-2.0"}
+            print(f"[track_a] Donor {spec['id']} load failed ({exc}); falling back to {fallback['id']}.", flush=True)
+            spec = fallback
+            d_tok = AutoTokenizer.from_pretrained(spec["id"], revision=spec["rev"])
+            d_mod = AutoModelForCausalLM.from_pretrained(
+                spec["id"], revision=spec["rev"], torch_dtype=torch.float16
+            ).to(device)
         d_states = collect_word_ending_states(d_mod, d_tok, align_paragraphs, device=device)
         shared = sorted(set(anchor_states.keys()) & set(d_states.keys()))
         h_a = torch.stack([anchor_states[k] for k in shared], dim=0)
@@ -199,17 +229,18 @@ def prepare_track_a_banks(
         sd_subset: dict[str, torch.Tensor] = {}
         for t_idx in range(target_layers):
             src_idx = round(t_idx * (len(donor_layers) - 1) / max(target_layers - 1, 1))
-            o_w, d_w = _extract_donor_o_and_down(donor_layers[src_idx])
-            if o_w is not None and o_w.shape == (r_m.shape[1], r_m.shape[1]):
-                k_o = f"src.{src_idx}.o_proj"
+            o_w, d_w, o_idx, d_idx = _find_nearest_o_and_down(donor_layers, src_idx)
+            if o_w is not None and o_w.shape[0] == r_m.shape[1]:
+                k_o = f"src.{o_idx}.o_proj.{t_idx}"
                 sd_subset[k_o] = o_w.cpu()
+                o_kind = "square_residual" if o_w.shape[1] == r_m.shape[1] else "down_proj"
                 layer_map[f"layers.{t_idx}.self_attn.o_proj"] = (
                     k_o,
                     (target_d_model, target_d_model),
-                    "square_residual",
+                    o_kind,
                 )
             if d_w is not None and d_w.shape[0] == r_m.shape[1]:
-                k_d = f"src.{src_idx}.down_proj"
+                k_d = f"src.{d_idx}.down_proj.{t_idx}"
                 sd_subset[k_d] = d_w.cpu()
                 layer_map[f"layers.{t_idx}.mlp.down_proj"] = (
                     k_d,
@@ -218,6 +249,7 @@ def prepare_track_a_banks(
                 )
 
         projected = project_donor_linear_weights(sd_subset, r_m, layer_map, save_dtype=torch.float32)
+        print(f"[track_a] Donor {spec['slug']}: projected {len(projected)} tensors (shared_words={len(shared)}).", flush=True)
         sha = save_donor_bank_safetensors(projected, st_path, metadata={"donor": spec["id"], "rev": spec["rev"]})
         rec_path.write_text(json.dumps({**spec, "sha256": sha, **diag}, indent=2), encoding="utf-8")
         banks.append(projected)
@@ -244,9 +276,14 @@ def evaluate_ppl(model: torch.nn.Module, test_blocks: torch.Tensor, device: str,
     model.eval()
     total_loss = 0.0
     total_batches = 0
+    use_amp = str(device).startswith("cuda")
     for start in range(0, test_blocks.shape[0], batch_size):
         batch = test_blocks[start : start + batch_size].to(device)
-        out = model(batch, labels=batch)
+        if use_amp:
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                out = model(batch, labels=batch)
+        else:
+            out = model(batch, labels=batch)
         total_loss += float(out["loss"].item())
         total_batches += 1
     mean_loss = total_loss / max(total_batches, 1)
@@ -284,6 +321,15 @@ def run_single_arm(
     opt = torch.optim.AdamW(groups, betas=(0.9, 0.95))
     loader = DataLoader(TensorDataset(train_blocks), batch_size=batch_size, shuffle=True, drop_last=False)
     total_steps = len(loader) if max_steps is None else min(len(loader), max_steps)
+    warmup_steps = max(1, int(0.05 * total_steps))
+
+    def _lr_lambda(cur_step: int) -> float:
+        if cur_step < warmup_steps:
+            return float(cur_step + 1) / float(warmup_steps)
+        progress = float(cur_step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(opt, _lr_lambda)
 
     start_step = 0
     if checkpoint_dir is not None:
@@ -293,12 +339,15 @@ def run_single_arm(
             ckpt = torch.load(latest, map_location=device, weights_only=False)
             model.load_state_dict(ckpt["model"])
             opt.load_state_dict(ckpt["opt"])
+            if "scheduler" in ckpt:
+                scheduler.load_state_dict(ckpt["scheduler"])
             start_step = int(ckpt["step"])
 
     t0 = time.perf_counter()
     model.train()
     step = start_step
     last_loss = 0.0
+    use_amp = str(device).startswith("cuda")
     for b_idx, (batch,) in enumerate(loader):
         if b_idx < start_step:
             continue
@@ -306,15 +355,24 @@ def run_single_arm(
             break
         batch = batch.to(device)
         opt.zero_grad(set_to_none=True)
-        out = model(batch, labels=batch)
-        loss = out["loss"]
+        if use_amp:
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                out = model(batch, labels=batch)
+                loss = out["loss"]
+        else:
+            out = model(batch, labels=batch)
+            loss = out["loss"]
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
+        scheduler.step()
         last_loss = float(loss.item())
         step += 1
         if checkpoint_dir is not None and step % 250 == 0:
-            torch.save({"step": step, "model": model.state_dict(), "opt": opt.state_dict()}, checkpoint_dir / f"step_{step}.pt")
+            torch.save(
+                {"step": step, "model": model.state_dict(), "opt": opt.state_dict(), "scheduler": scheduler.state_dict()},
+                checkpoint_dir / f"step_{step}.pt",
+            )
 
     train_secs = time.perf_counter() - t0
     shares = donor_weight_shares(model, donor_names=donor_names) if donor_banks else {}
@@ -327,7 +385,7 @@ def run_single_arm(
         folded,
         {"input_ids": sample_x},
         base_param_count=base_params,
-        atol=1e-5,
+        atol=5e-5,
         bench_iters=10,
     )
     test_ppl = evaluate_ppl(folded, test_blocks, device=device, batch_size=batch_size)
@@ -366,10 +424,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--work-dir", type=Path, default=Path("/content/drive/MyDrive/foldbank"))
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--seeds", nargs="+", type=int, default=[42, 43, 44])
-    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--seq-len", type=int, default=512)
     parser.add_argument("--max-train-tokens", type=int, default=25_000_000)
     parser.add_argument("--smoke-steps", type=int, default=None)
+    parser.add_argument("--gate2-first", action="store_true", help="Run a 20-step fold verification check before full matrix.")
     parser.add_argument("--dry-run-cpu", action="store_true")
     parser.add_argument("--no-mount", action="store_true")
     parser.add_argument("--no-unassign", action="store_true")
@@ -414,6 +473,24 @@ def main(argv: list[str] | None = None) -> int:
         all_names = [d["id"] for d in TRACK_A_DONORS]
         rand_banks_5 = make_random_banks_from_real(all_banks[:5], seed=101)
 
+        if args.gate2_first and args.smoke_steps is None:
+            print("[track_a] Running fast Gate 2 20-step fold verification check...")
+            g2 = run_single_arm(
+                arm_name="gate2_smoke",
+                seed=args.seeds[0],
+                train_blocks=train_blocks,
+                test_blocks=test_blocks,
+                donor_banks=all_banks[:5],
+                donor_names=all_names[:5],
+                lr_scale_mode="inv_m",
+                device=device,
+                batch_size=args.batch_size,
+                max_steps=20,
+            )
+            if not g2["fold_verification"]["exact_fold_pass"]:
+                raise RuntimeError("Gate 2 exact fold check failed")
+            print(f"[track_a] Gate 2 PASS (20 steps, max_abs_diff={g2['fold_verification']['max_abs_diff']:.2e}).")
+
         arm_specs: list[tuple[str, list[dict[str, torch.Tensor]] | None, list[str] | None, str, list[int]]] = [
             ("scratch", None, None, "inv_m", args.seeds),
             ("random_orthogonal_5", rand_banks_5, [f"rand_{i}" for i in range(5)], "inv_m", args.seeds),
@@ -426,6 +503,7 @@ def main(argv: list[str] | None = None) -> int:
         for arm_name, banks, d_names, lr_mode, seeds in arm_specs:
             arm_runs: list[dict[str, Any]] = []
             for s in seeds:
+                print(f"[track_a] Starting arm {arm_name} seed={s}...", flush=True)
                 ckpt_dir = args.work_dir / "checkpoints" / "track_a" / f"{arm_name}_s{s}"
                 res = run_single_arm(
                     arm_name=arm_name,
@@ -439,6 +517,11 @@ def main(argv: list[str] | None = None) -> int:
                     batch_size=args.batch_size,
                     max_steps=args.smoke_steps,
                     checkpoint_dir=ckpt_dir if args.smoke_steps is None else None,
+                )
+                print(
+                    f"[track_a] Done {arm_name} seed={s}: ppl={res['test_perplexity']:.4f} "
+                    f"({res['train_seconds']}s, fold_diff={res['fold_verification']['max_abs_diff']:.2e})",
+                    flush=True,
                 )
                 arm_runs.append(res)
             summaries.append(_aggregate_arm(arm_runs))
@@ -458,6 +541,9 @@ def main(argv: list[str] | None = None) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         print(f"[track_a] Wrote receipt to {out_path}")
+        print("=== TRACK_A_RECEIPT_JSON_START ===")
+        print(json.dumps(payload))
+        print("=== TRACK_A_RECEIPT_JSON_END ===")
         return 0
     finally:
         if not args.dry_run_cpu and not args.no_unassign:

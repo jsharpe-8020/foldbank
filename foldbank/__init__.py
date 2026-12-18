@@ -12,6 +12,7 @@ from foldbank.bank import (
     attach_foldbank,
     build_foldbank_param_groups,
     donor_weight_shares,
+    set_eval_weight_cache,
 )
 from foldbank.fold import fold_model, verify_exact_fold
 from foldbank.model_15m import TinyTransformerConfig, TinyTransformerLM, build_15m_transformer
@@ -43,6 +44,7 @@ __all__ = [
     "project_donor_linear_weights",
     "project_weight_matrix",
     "save_donor_bank_safetensors",
+    "set_eval_weight_cache",
     "verify_exact_fold",
     "word_ending_token_indices",
 ]

@@ -9,6 +9,33 @@ FoldBank implements the aligned weight-bank mechanism described in [@SethBurkart
 1. **Track A (Multi-Seed WikiText-103 + Null Control):** 15.7M SwiGLU/RoPE Transformer (`25M` tokens, 3 seeds) comparing `Scratch`, **`FoldBank-Random`** (Frobenius-norm-matched Haar-random orthogonal matrices), `5 Real Donors` (`1/M` LR), `11 Real Donors` (`1/M` LR), and `11 Real Donors` (fixed LR overshoot check).
 2. **Track B (Federal Medicare Clinical Rules):** `Qwen/Qwen2.5-3B-Instruct` in `bf16` on the Apache-2.0, SHA-256-locked [cms-medicare-policy-audit](https://github.com/jsharpe-8020/cms-medicare-policy-audit) verifier (`Cleaned-32 Clause-Only F1` + `blind_holdout_30_inputs.jsonl`), testing `SFT-only`, `SFT+GRPO`, `FoldBank-Random` (folded), and `FoldBank-CrossFamily` (folded to plain `Qwen2.5-3B-Instruct` with `0` extra parameters and `0%` latency overhead).
 
+## Verified A100 Results (Track A & Track B)
+
+All runs executed on `NVIDIA A100-SXM4-40GB` (`status: verified_gpu_run`, `0` extra parameters after `float64` fold, `max_abs_diff = 0.0`).
+
+### Track A: 15.7M WikiText-103 (25M Tokens, 3 Seeds)
+
+| Arm | Donors | Bank LR | Seeds | Test PPL (mean ± std) | Fold Forward Speedup |
+|---|---|---|---|---|---|
+| `scratch` | 0 | `inv_m` | 42, 43, 44 | **169.68** ± 0.92 | baseline (~30.3k tok/s) |
+| `random_orthogonal_5` (Null) | 5 | `inv_m` | 42, 43, 44 | **157.94** ± 0.64 | ~2.06k → **31.3k tok/s** (~15×) |
+| `real_donors_5` | 5 | `inv_m` | 42, 43, 44 | **158.96** ± 0.64 | ~2.06k → **30.7k tok/s** (~15×) |
+| `real_donors_11_inv_m` | 11 | `inv_m` | 42, 43, 44 | **162.77** ± 0.69 | ~1.06k → **30.8k tok/s** (~29×) |
+| `real_donors_11_fixed_lr` | 11 | `fixed` | 42 | **161.09** | ~1.07k → **30.9k tok/s** (~29×) |
+
+- **Null-control result:** `real_donors_5` lowered perplexity by `-10.72` vs `scratch`, yet the Frobenius-norm-matched `random_orthogonal_5` null control outperformed `real_donors_5` on every seed with near-identical Frobenius slot shares (`rand_0: 47.3–50.4%` vs `SmolLM2-360M: 45.0–54.3%`).
+
+### Track B: Qwen2.5-3B-Instruct (`bf16`) on Federal CMS Medicare Rules
+
+| Arm | SFT / GRPO | Cleaned-32 Clause F1 (95% CI) | Frozen-36 F1 | Greedy Decode | Fold Forward Speedup |
+|---|---|---|---|---|---|
+| `arm1a_sft_only` | 120 / 0 | **42.51%** (37.3%–47.4%) | 42.15% | 21.71 tok/s | 43.1 → ~150 tok/s (`0` extra params) |
+| `arm1b_sft_grpo` | 120 / 40 | **44.45%** (39.5%–48.1%) | **44.77%** | 21.97 tok/s | 43.1 → ~150 tok/s (`0` extra params) |
+| `arm2_foldbank_random` (Null) | 120 / 40 | **43.63%** (37.9%–47.5%) | 43.03% | 21.96 tok/s | 3.6 → ~150 tok/s (~41×, `0` extra) |
+| `arm3_foldbank_crossfamily` | 120 / 40 | **42.96%** (36.2%–47.1%) | 43.77% | 21.80 tok/s | 3.6 → ~150 tok/s (~41×, `0` extra) |
+
+- **Healthcare & null-control result:** Full `bf16` SFT+GRPO reached **44.45% Cleaned-32 F1** (vs the prior 4-bit `41.1%` baseline), while `FoldBank-CrossFamily` (`42.96%`) did not beat `FoldBank-Random` (`43.63%`) or `SFT+GRPO` (`44.45%`), with overlapping 95% CIs across all 4 arms and near-identical Frobenius routing (`Phi-3.5-mini` slot `64.5%` vs `rand_2` `64.6%`).
+
 ## Layer Equation & Exact Folding
 
 ```text

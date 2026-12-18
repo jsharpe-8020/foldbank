@@ -172,6 +172,18 @@ class FoldBankLinear(nn.Module):
             self.register_parameter("lora_A", None)
             self.register_parameter("lora_B", None)
 
+        self._cached_eval_weight: torch.Tensor | None = None
+
+    @torch.no_grad()
+    def set_eval_cache(self, enabled: bool) -> None:
+        """Cache or clear the effective linear weight in base dtype for fast eval/rollout generation."""
+        if enabled:
+            self._cached_eval_weight = self.effective_weight(dtype=torch.float64).to(
+                dtype=self.base_linear.weight.dtype
+            )
+        else:
+            self._cached_eval_weight = None
+
     def bank_delta_weight(self, dtype: torch.dtype = torch.float64) -> torch.Tensor:
         """Compute `g_i * Q_i @ sum_m U_m (sum_k alpha_{i,m,k} * s_out * D_{m,k} * s_in)`."""
         total = torch.zeros(
@@ -208,11 +220,25 @@ class FoldBankLinear(nn.Module):
         return self.base_linear.bias.to(dtype=dtype)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        compute_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+        if not self.training and self._cached_eval_weight is not None:
+            return F.linear(x, self._cached_eval_weight.to(dtype=x.dtype), self.base_linear.bias)
+        if not self.training:
+            compute_dtype = torch.float64
+        else:
+            compute_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
         w_eff = self.effective_weight(dtype=compute_dtype).to(dtype=x.dtype)
         b_eff = self.effective_bias(dtype=compute_dtype)
         b_cast = b_eff.to(dtype=x.dtype) if b_eff is not None else None
         return F.linear(x, w_eff, b_cast)
+
+
+@torch.no_grad()
+def set_eval_weight_cache(model: nn.Module, enabled: bool) -> None:
+    """Cache or clear folded eval weights on FoldBankLinear/adapter modules during generation."""
+    for mod in model.modules():
+        fn = getattr(mod, "set_eval_cache", None)
+        if callable(fn):
+            fn(enabled)
 
 
 def _match_layer_index(module_name: str, layer_indices: tuple[int, ...] | None) -> bool:

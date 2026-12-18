@@ -12,12 +12,15 @@ Compares 4 apples-to-apples arms, each collapsed to plain Qwen2.5-3B-Instruct (`
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
 import gc
+import io
 import json
 import subprocess
 import sys
 import time
+import zipfile
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -43,6 +46,7 @@ from foldbank import (  # noqa: E402
     make_random_orthogonal_control,
     project_donor_linear_weights,
     save_donor_bank_safetensors,
+    set_eval_weight_cache,
     verify_exact_fold,
 )
 from foldbank.align import collect_word_ending_states  # noqa: E402
@@ -123,14 +127,27 @@ class LoRALinear(nn.Module):
         self.lora_A = nn.Parameter(torch.empty((r, self.in_features), device=dev, dtype=dt))
         self.lora_B = nn.Parameter(torch.zeros((self.out_features, r), device=dev, dtype=dt))
         nn.init.kaiming_uniform_(self.lora_A, a=5**0.5)
+        self._cached_eval_weight: torch.Tensor | None = None
 
     def effective_weight(self, dtype: torch.dtype = torch.float64) -> torch.Tensor:
         return self.base_linear.weight.to(dtype=dtype) + self.scale * (
             self.lora_B.to(dtype=dtype) @ self.lora_A.to(dtype=dtype)
         )
 
+    @torch.no_grad()
+    def set_eval_cache(self, enabled: bool) -> None:
+        if enabled:
+            self._cached_eval_weight = self.effective_weight(dtype=torch.float64).to(
+                dtype=self.base_linear.weight.dtype
+            )
+        else:
+            self._cached_eval_weight = None
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        w = self.effective_weight(dtype=x.dtype)
+        if not self.training and self._cached_eval_weight is not None:
+            return F.linear(x, self._cached_eval_weight.to(dtype=x.dtype), self.base_linear.bias)
+        compute_dtype = torch.float64 if not self.training else x.dtype
+        w = self.effective_weight(dtype=compute_dtype).to(dtype=x.dtype)
         return F.linear(x, w, self.base_linear.bias)
 
 
@@ -314,14 +331,20 @@ def run_sft_and_grpo(
             p_ids = tok(prompt_str, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
             p_len = p_ids.shape[1]
             model.eval()
+            model.gradient_checkpointing_disable()
+            model.config.use_cache = True
+            set_eval_weight_cache(model, True)
             with torch.no_grad():
                 gen_out = model.generate(
                     input_ids=p_ids.repeat(g_size, 1),
-                    max_new_tokens=512,
+                    max_new_tokens=448,
                     do_sample=True,
                     temperature=0.8,
                     pad_token_id=tok.pad_token_id,
                 )
+            set_eval_weight_cache(model, False)
+            model.config.use_cache = False
+            model.gradient_checkpointing_enable()
             comps = [tok.decode(gen_out[i, p_len:], skip_special_tokens=True) for i in range(g_size)]
             rew = torch.tensor([rewards.score_prediction(c, row["ground_truth"]).total_reward for c in comps], dtype=torch.float32, device=device)
             adv = (rew - rew.mean()) / (rew.std(unbiased=False) + 1e-6)
@@ -342,6 +365,13 @@ def run_sft_and_grpo(
             opt.step()
 
     shares = donor_weight_shares(model, donor_names=donor_names) if donor_banks else {}
+    set_eval_weight_cache(model, False)
+    del opt
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    model.gradient_checkpointing_disable()
+    model.config.use_cache = True
     unfolded = copy.deepcopy(model)
     folded = merge_all_adapters(model)
     sample_x = tok("CMS Medicare LCD policy coverage criteria.", return_tensors="pt").input_ids.to(device)
@@ -350,33 +380,78 @@ def run_sft_and_grpo(
     )
     del unfolded
     gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     return folded, tok, fold_receipt, shares
 
 
 @torch.no_grad()
-def predict_rows(model: Any, tok: Any, rows: Sequence[Mapping[str, Any]], device: str) -> tuple[list[dict[str, Any]], float]:
+def predict_rows(
+    model: Any,
+    tok: Any,
+    rows: Sequence[Mapping[str, Any]],
+    device: str,
+    batch_size: int = 6,
+) -> tuple[list[dict[str, Any]], float]:
     model.eval()
     preds: list[dict[str, Any]] = []
+    prompts = [_render_chat(tok, row["user_prompt"], None) for row in rows]
+
+    # Measure single-stream decode speed on the first min(4, len(rows)) rows
+    single_n = min(4, len(rows))
     tot_tokens = 0
     t0 = time.perf_counter()
-    for row in rows:
-        prompt_str = _render_chat(tok, row["user_prompt"], None)
-        inp = tok(prompt_str, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
-        out = model.generate(input_ids=inp, max_new_tokens=512, do_sample=False, pad_token_id=tok.pad_token_id)
+    for i in range(single_n):
+        inp = tok(prompts[i], return_tensors="pt", add_special_tokens=False).input_ids.to(device)
+        out = model.generate(input_ids=inp, max_new_tokens=448, do_sample=False, pad_token_id=tok.pad_token_id)
         gen = out[0, inp.shape[1] :]
         tot_tokens += int(gen.numel())
-        text = tok.decode(gen, skip_special_tokens=True)
-        preds.append({"lcd_id": row["lcd_id"], "prediction": text})
+        preds.append({"lcd_id": rows[i]["lcd_id"], "prediction": tok.decode(gen, skip_special_tokens=True)})
     elapsed = max(time.perf_counter() - t0, 1e-6)
-    return preds, round(tot_tokens / elapsed, 2)
+    gen_tok_s = round(tot_tokens / elapsed, 2) if single_n > 0 else 0.0
+
+    # Batch the remaining rows using left-padding
+    if len(rows) > single_n:
+        orig_padding_side = getattr(tok, "padding_side", "right")
+        tok.padding_side = "left"
+        try:
+            for start in range(single_n, len(rows), batch_size):
+                end = min(start + batch_size, len(rows))
+                enc = tok(
+                    prompts[start:end],
+                    return_tensors="pt",
+                    padding=True,
+                    add_special_tokens=False,
+                ).to(device)
+                inp_len = enc.input_ids.shape[1]
+                out = model.generate(
+                    input_ids=enc.input_ids,
+                    attention_mask=enc.attention_mask,
+                    max_new_tokens=448,
+                    do_sample=False,
+                    pad_token_id=tok.pad_token_id,
+                )
+                for j in range(end - start):
+                    gen = out[j, inp_len:]
+                    preds.append(
+                        {
+                            "lcd_id": rows[start + j]["lcd_id"],
+                            "prediction": tok.decode(gen, skip_special_tokens=True),
+                        }
+                    )
+        finally:
+            tok.padding_side = orig_padding_side
+
+    return preds, gen_tok_s
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Track B CMS Medicare FoldBank stress test.")
     parser.add_argument("--work-dir", type=Path, default=Path("/content/drive/MyDrive/foldbank"))
-    parser.add_argument("--sft-steps", type=int, default=50)
-    parser.add_argument("--grpo-steps", type=int, default=200)
+    parser.add_argument("--sft-steps", type=int, default=120)
+    parser.add_argument("--grpo-steps", type=int, default=40)
     parser.add_argument("--sft-only", action="store_true", help="Cut-line mode: skip GRPO and run 3-arm SFT-only.")
+    parser.add_argument("--arms", nargs="+", default=None, help="Optional subset of arm names to execute.")
     parser.add_argument("--smoke-steps", type=int, default=None)
     parser.add_argument("--dry-run-cpu", action="store_true")
     parser.add_argument("--no-mount", action="store_true")
@@ -440,6 +515,11 @@ def main(argv: list[str] | None = None) -> int:
         ]
         if grpo_n > 0:
             arms.insert(1, ("arm1b_sft_grpo", None, None, sft_n, grpo_n))
+        if args.arms:
+            allowed = set(args.arms)
+            arms = [a for a in arms if a[0] in allowed]
+            if not arms:
+                raise ValueError(f"--arms {args.arms} matched no known arms")
 
         t_all = time.perf_counter()
         results_dir = args.work_dir / "results"
@@ -447,6 +527,7 @@ def main(argv: list[str] | None = None) -> int:
         arm_summaries: list[dict[str, Any]] = []
 
         for arm_name, banks, d_names, a_sft, a_grpo in arms:
+            print(f"[track_b] Starting arm {arm_name} (sft={a_sft}, grpo={a_grpo})...", flush=True)
             folded, tok, fold_receipt, shares = run_sft_and_grpo(
                 arm_name, train_rows, banks, d_names, a_sft, a_grpo, device=device
             )
@@ -477,6 +558,12 @@ def main(argv: list[str] | None = None) -> int:
                 check=True,
             )
             v_data = json.loads(verifier_out.read_text(encoding="utf-8"))
+            c32 = v_data["headline_cleaned_32_strict"]
+            print(
+                f"[track_b] Done {arm_name}: Cleaned-32 F1={c32['clause_only_composite_f1']:.1%} "
+                f"| gen_tok_s={gen_tok_s} | fold_diff={fold_receipt['max_abs_diff']:.2e}",
+                flush=True,
+            )
             arm_summaries.append(
                 {
                     "arm": arm_name,
@@ -485,8 +572,11 @@ def main(argv: list[str] | None = None) -> int:
                     "gen_tok_s": gen_tok_s,
                     "fold_verification": fold_receipt,
                     "donor_shares": shares,
-                    "cleaned_32": v_data["cleaned_32_clause_only"],
+                    "cleaned_32": v_data["headline_cleaned_32_strict"],
+                    "cleaned_32_fence_stripped": v_data["headline_cleaned_32_fence_stripped"],
+                    "cleaned_32_by_stratum": v_data["cleaned_32_by_stratum_fence_stripped"],
                     "frozen_36": v_data["frozen_36_strict"],
+                    "integrity_locks": v_data["integrity_locks"],
                 }
             )
             del folded
@@ -503,6 +593,20 @@ def main(argv: list[str] | None = None) -> int:
             "arms": arm_summaries,
         }
         (results_dir / "track_b_receipts.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        print("=== TRACK_B_RECEIPT_JSON_START ===", flush=True)
+        print(json.dumps(payload), flush=True)
+        print("=== TRACK_B_RECEIPT_JSON_END ===", flush=True)
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for pattern in ("preds_*.jsonl", "blind_preds_*.jsonl", "verifier_*.json"):
+                for p in sorted(results_dir.glob(pattern)):
+                    zf.write(p, p.name)
+        b64_archive = base64.b64encode(buf.getvalue()).decode("ascii")
+        print("=== TRACK_B_ARCHIVE_B64_START ===", flush=True)
+        for i in range(0, len(b64_archive), 120):
+            print(b64_archive[i : i + 120], flush=True)
+        print("=== TRACK_B_ARCHIVE_B64_END ===", flush=True)
         return 0
     finally:
         if not args.dry_run_cpu and not args.no_unassign:
