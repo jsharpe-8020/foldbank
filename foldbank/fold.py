@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import gc
+import math
 import time
 from typing import Any, Mapping
 
@@ -136,8 +137,11 @@ def verify_exact_fold(
         logits_unfolded = _extract_logits(unfolded_model(sample_inputs))
         logits_folded = _extract_logits(folded_model(sample_inputs))
 
+    if not (torch.isfinite(logits_unfolded).all() and torch.isfinite(logits_folded).all()):
+        raise AssertionError("Non-finite logits encountered during exact fold verification")
+
     max_abs_diff = float((logits_unfolded.float() - logits_folded.float()).abs().max().item())
-    if max_abs_diff > atol:
+    if not math.isfinite(max_abs_diff) or max_abs_diff > atol:
         raise AssertionError(f"Folded logits diverged: max_abs_diff={max_abs_diff:.3e} > atol={atol:.3e}")
 
     unfolded_ms, unfolded_tok_s = _time_forward(unfolded_model, sample_inputs, iters=bench_iters)

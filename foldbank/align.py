@@ -45,12 +45,14 @@ def word_ending_token_indices(
         word_ends: list[tuple[int, str, int]] = []
         for w_idx, w_str, w_start, w_end in words:
             best_tok = -1
+            best_end = -1
             for t_idx, (t_start, t_end) in enumerate(offsets):
                 if t_start == t_end:
                     continue
                 if t_end > w_start and t_start < w_end:
                     best_tok = t_idx
-            if best_tok >= 0:
+                    best_end = max(best_end, int(t_end))
+            if best_tok >= 0 and best_end >= w_end:
                 word_ends.append((w_idx, w_str, best_tok))
         return input_ids, word_ends
 

@@ -60,8 +60,8 @@ def _render_track_a(data: dict[str, Any] | None) -> str:
         f'| GPU: {html.escape(str(data.get("gpu_profile", {}).get("gpu_name", "N/A")))} '
         f'| Wall clock: {data.get("wall_clock_seconds", 0)}s '
         '| 13/13 folded (<code>0</code> extra params, <code>max_abs_diff = 0.00e+00</code>)</p>'
-        "<table><thead><tr><th>Arm</th><th>Donors</th><th>Bank LR</th><th>Seeds</th><th>Test PPL (mean &plusmn; std)</th><th>Verify Fold Speedup</th></tr></thead>"
-        f"<tbody>{''.join(rows)}</tbody></table>"
+        '<div class="table-wrap"><table><thead><tr><th>Arm</th><th>Donors</th><th>Bank LR</th><th>Seeds</th><th>Test PPL (mean &plusmn; std)</th><th>Verify Fold Speedup</th></tr></thead>'
+        f"<tbody>{''.join(rows)}</tbody></table></div>"
         '<p class="finding-note"><strong>Key Null-Control Finding (Track A):</strong> '
         'Comparing <code>real_donors_5</code> (<code>158.96 &plusmn; 0.64</code>) to <code>scratch</code> (<code>169.68 &plusmn; 0.92</code>) shows a &minus;10.72 PPL drop. '
         'However, the Frobenius-norm-matched <code>random_orthogonal_5</code> control (<code>157.94 &plusmn; 0.64</code>) outperformed the 5 real donors on all 3 seeds (42/43/44) '
@@ -136,21 +136,21 @@ def _render_track_b(data: dict[str, Any] | None) -> str:
                 )
         share_block = (
             "<h3>Donor-Share Null-Control Fingerprint (FoldBank Track B)</h3>"
-            "<table><thead><tr><th>Bank Slot</th><th>Real Donor</th><th>FoldBank-Random Share</th><th>FoldBank-CrossFamily Share</th></tr></thead>"
-            f"<tbody>{''.join(share_rows)}</tbody></table>"
+            '<div class="table-wrap"><table><thead><tr><th>Bank Slot</th><th>Real Donor</th><th>FoldBank-Random Share</th><th>FoldBank-CrossFamily Share</th></tr></thead>'
+            f"<tbody>{''.join(share_rows)}</tbody></table></div>"
             '<p class="finding-note"><strong>Key Finding (Track B):</strong> Full <code>bf16</code> SFT+GRPO (<code>arm1b_sft_grpo</code>) '
             'reached <strong>44.45%</strong> Cleaned-32 F1 (CI95 39.5%&ndash;48.1%), ahead of the prior 4-bit 41.1% baseline. '
             'On Cleaned-32, <code>FoldBank-CrossFamily</code> (42.96%) did not outperform <code>FoldBank-Random</code> (43.63%) or no-bank <code>SFT+GRPO</code> (44.45%), '
             'with overlapping 95% CIs across all four arms, while unnormalized Procrustes donor routing assigned nearly identical Frobenius share to Slot 2 '
             '(<code>64.6%</code> random vs <code>64.5%</code> Phi-3.5-mini). Folding collapsed all adapters to plain <code>Qwen2.5-3B</code> '
             'with 0 extra weights (~3.6 &rarr; ~150 tok/s forward verification, ~41&times; speedup).</p>'
-        )
+        ) if share_rows else ""
 
     return (
         f"{banner}"
-        "<table><thead><tr><th>System</th><th>Regime / Folding Receipt</th><th>Cleaned-32 Clause F1 (95% CI)</th>"
+        '<div class="table-wrap"><table><thead><tr><th>System</th><th>Regime / Folding Receipt</th><th>Cleaned-32 Clause F1 (95% CI)</th>'
         "<th>Frozen-36 F1 / Reward (Pass@1)</th><th>Audit / Fold</th></tr></thead>"
-        f"<tbody>{base_rows}{new_rows}</tbody></table>"
+        f"<tbody>{base_rows}{new_rows}</tbody></table></div>"
         f"{share_block}"
     )
 
@@ -224,6 +224,9 @@ def build_html() -> str:
       border-radius: 10px;
       padding: 18px;
       margin-bottom: 18px;
+    }}
+    .table-wrap {{
+      width: 100%;
       overflow-x: auto;
     }}
     .status-badge {{

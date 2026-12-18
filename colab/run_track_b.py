@@ -143,9 +143,15 @@ class LoRALinear(nn.Module):
         else:
             self._cached_eval_weight = None
 
+    def train(self, mode: bool = True) -> "LoRALinear":
+        if mode:
+            self._cached_eval_weight = None
+        return super().train(mode)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if not self.training and self._cached_eval_weight is not None:
-            return F.linear(x, self._cached_eval_weight.to(dtype=x.dtype), self.base_linear.bias)
+            b_cast = self.base_linear.bias.to(dtype=x.dtype) if self.base_linear.bias is not None else None
+            return F.linear(x, self._cached_eval_weight.to(dtype=x.dtype), b_cast)
         compute_dtype = torch.float64 if not self.training else x.dtype
         w = self.effective_weight(dtype=compute_dtype).to(dtype=x.dtype)
         return F.linear(x, w, self.base_linear.bias)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -292,6 +293,105 @@ class TestFoldBank(unittest.TestCase):
         for metric_key in ("clause_only_composite_f1", "clause_only_row_ci95", "mean_total_reward", "pass_at_1_rate"):
             self.assertIn(metric_key, data["headline_cleaned_32_strict"])
             self.assertIn(metric_key, data["frozen_36_strict"])
+
+    def test_eval_weight_cache_bias_dtype_and_train_invalidation(self) -> None:
+        torch.manual_seed(0)
+        m = nn.Sequential(nn.Linear(16, 16, bias=True, dtype=torch.float32))
+        attach_foldbank(m, [{"0": torch.randn((16, 16), dtype=torch.float32)}], FoldBankConfig(target_modules=("0",), lora_r=4))
+        m.eval()
+        x64 = torch.randn((2, 16), dtype=torch.float64)
+        with torch.no_grad():
+            uncached_64 = m(x64)
+            set_eval_weight_cache(m, True)
+            cached_64 = m(x64)
+        self.assertLess((uncached_64 - cached_64).abs().max().item(), 1e-5)
+
+        # Switching to train() must invalidate stale cached weights
+        m.train()
+        self.assertIsNone(m[0]._cached_eval_weight)
+        opt = torch.optim.SGD(m.parameters(), lr=0.1)
+        x32 = torch.randn((2, 16), dtype=torch.float32)
+        opt.zero_grad()
+        m(x32).pow(2).sum().backward()
+        opt.step()
+
+        m.eval()
+        unfolded = copy.deepcopy(m)
+        folded = fold_model(m, in_place=False)
+        receipt = verify_exact_fold(unfolded, folded, x32, base_param_count=16 * 16 + 16, atol=1e-5, bench_iters=1)
+        self.assertTrue(receipt["exact_fold_pass"])
+
+    def test_verify_exact_fold_rejects_nan_logits(self) -> None:
+        torch.manual_seed(0)
+        model = nn.Sequential(nn.Linear(8, 8, bias=False))
+        base_params = sum(p.numel() for p in model.parameters())
+        attach_foldbank(model, [{"0": torch.randn((8, 8))}], FoldBankConfig(target_modules=("0",)))
+        with torch.no_grad():
+            model[0].alpha.fill_(float("nan"))
+        unfolded = copy.deepcopy(model)
+        folded = fold_model(model, in_place=False)
+        with self.assertRaises(AssertionError):
+            verify_exact_fold(unfolded, folded, torch.randn((2, 8)), base_param_count=base_params, atol=1e-5, bench_iters=1)
+
+    def test_word_ending_omits_truncated_boundary_word(self) -> None:
+        class _TruncFastTok:
+            def __call__(
+                self,
+                text: str,
+                return_offsets_mapping: bool = False,
+                add_special_tokens: bool = False,
+                truncation: bool = False,
+                max_length: int = 512,
+            ) -> dict:
+                del add_special_tokens
+                ids: list[int] = []
+                offsets: list[tuple[int, int]] = []
+                i = 0
+                while i < len(text):
+                    if text[i].isspace():
+                        i += 1
+                        continue
+                    j = i
+                    while j < len(text) and not text[j].isspace():
+                        j += 1
+                    for k in range(i, j, 3):
+                        ids.append(k + 1)
+                        offsets.append((k, min(k + 3, j)))
+                    i = j
+                if truncation:
+                    ids = ids[:max_length]
+                    offsets = offsets[:max_length]
+                out: dict = {"input_ids": ids}
+                if return_offsets_mapping:
+                    out["offset_mapping"] = offsets
+                return out
+
+        _ids, word_ends = word_ending_token_indices("alpha supercalifragilistic", _TruncFastTok(), max_length=4)
+        self.assertEqual(word_ends, [(0, "alpha", 1)])
+
+    def test_audit_public_repo_catches_case_variants_paths_and_ignored(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as td:
+            scratch = Path(td)
+            subprocess.run(["git", "init", "-q", str(scratch)], check=True)
+            (scratch / "scripts").mkdir()
+            shutil.copy2(repo_root / "scripts" / "audit_public_repo.py", scratch / "scripts" / "audit_public_repo.py")
+            shutil.copy2(repo_root / "DONORS.md", scratch / "DONORS.md")
+            shutil.copy2(repo_root / ".gitignore", scratch / ".gitignore")
+            (scratch / "LEAK.yaml").write_text("tool: " + "ui" + "path\n", encoding="utf-8")
+            (scratch / "dist").mkdir()
+            (scratch / "dist" / "tracked.txt").write_text("kai" + "ser\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(scratch), "add", "LEAK.yaml", "DONORS.md", ".gitignore"], check=True)
+            subprocess.run(["git", "-C", str(scratch), "add", "-f", "dist/tracked.txt"], check=True)
+            proc = subprocess.run(
+                [sys.executable, str(scratch / "scripts" / "audit_public_repo.py")],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("LEAK.yaml", proc.stderr)
+            self.assertIn("dist/tracked.txt", proc.stderr)
 
 
 if __name__ == "__main__":

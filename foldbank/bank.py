@@ -184,6 +184,11 @@ class FoldBankLinear(nn.Module):
         else:
             self._cached_eval_weight = None
 
+    def train(self, mode: bool = True) -> "FoldBankLinear":
+        if mode:
+            self._cached_eval_weight = None
+        return super().train(mode)
+
     def bank_delta_weight(self, dtype: torch.dtype = torch.float64) -> torch.Tensor:
         """Compute `g_i * Q_i @ sum_m U_m (sum_k alpha_{i,m,k} * s_out * D_{m,k} * s_in)`."""
         total = torch.zeros(
@@ -221,7 +226,8 @@ class FoldBankLinear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if not self.training and self._cached_eval_weight is not None:
-            return F.linear(x, self._cached_eval_weight.to(dtype=x.dtype), self.base_linear.bias)
+            b_cast = self.base_linear.bias.to(dtype=x.dtype) if self.base_linear.bias is not None else None
+            return F.linear(x, self._cached_eval_weight.to(dtype=x.dtype), b_cast)
         if not self.training:
             compute_dtype = torch.float64
         else:
