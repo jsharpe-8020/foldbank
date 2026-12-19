@@ -60,7 +60,7 @@ def _render_track_a_v2(data: dict[str, Any] | None) -> str:
         'With compact 8,192 BPE vocab (80.1% params in hooked layers), all 7 projections, <code>\\n</code>-sink + whitened Procrustes, and intact warm-start, '
         '<code>real_donors_5_warmstart</code> reached <strong>47.33</strong> (&minus;3.08 vs <code>scratch</code> 50.41). '
         'Yet the zero-knowledge <code>random_orthogonal_5_warmstart</code> placebo already delivered <strong>&minus;2.24 (73%)</strong> of that drop (48.17), '
-        'leaving a seed-noisy &minus;0.84 (27%) delta where 69.0% of borrowed Frobenius norm routed back to the anchor model (<code>SmolLM2-360M</code>) and training ran 6.7&times; slower (453.9s vs 67.6s). '
+        'leaving a seed-noisy &minus;0.84 (27%) delta where a 3-seed mean of 66.2% (69.0% on seed 42) of borrowed Frobenius norm routed back to the anchor model (<code>SmolLM2-360M</code>) and training ran 6.7&times; slower (453.9s vs 67.6s). '
         'Without warm-start, both <code>real_donors_5</code> (49.24) and <code>real_donors_11_inv_m</code> (49.12) failed to beat <code>random_orthogonal_5</code> (49.03).</p>'
     )
 
