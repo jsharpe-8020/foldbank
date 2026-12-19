@@ -39,6 +39,7 @@ from foldbank.nullspace_imprint import (
     fit_trajectory_procrustes,
     make_combined_json_background_keys,
     normalize_background_keys,
+    solve_overdetermined_domain_delta,
     solve_woodbury_nullspace_delta,
 )
 from foldbank.project_bank import (
@@ -91,6 +92,7 @@ __all__ = [
     "select_canonical_attention_targets",
     "set_eval_weight_cache",
     "solve_maxvar_gcca",
+    "solve_overdetermined_domain_delta",
     "solve_woodbury_nullspace_delta",
     "verify_exact_fold",
     "warm_start_model_from_banks",

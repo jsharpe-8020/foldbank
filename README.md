@@ -8,7 +8,7 @@ FoldBank cleanly separates and tests three distinct lines of work against matche
 
 - **Cross-family aligned weight-bank borrowing (`@SethBurkart`):** Procrustes-aligned parallel weight banks that fold back into base linear layers (`v1` / `v2` historical tracks below).
 - **Representation alignment (`@viviencheng__` / Hazy Research, [Plato's Key](https://hazyresearch.stanford.edu/blog/2026-11-25-platos-key)):** Word-ending hidden-state alignment across heterogeneous tokenizers.
-- **Zero-gradient null-space weight editing (`@nickvernij` / Divergent Labs, [Plato's Imprint](https://divergentlabs.xyz/blog/platos-imprint)):** Closed-form Woodbury `W_down` imprinting under a background-key null-space lock (`Track B v3 / v3.1` below).
+- **Zero-gradient null-space weight editing (`@nickvernij` / Divergent Labs, [Plato's Imprint](https://divergentlabs.xyz/blog/platos-imprint)):** Closed-form Woodbury `W_down` imprinting under a background-key null-space lock (`Track B v3 / v3.1 / v4` below).
 - **Gauge-free functional circuit compilation (`FoldBank v3.1`, new):** Symmetric `MAXVAR-GCCA` Lexical Rosetta embeddings + norm-bounded causal-KL `Q/K` attention-pattern compilation across 4 distinct Apache-2.0 model families with **no single anchor**, **0 wrapper modules**, **0 extra parameters**, and **1.0× native training speed** (`Track A v3.1` below).
 
 ## Verified GPU Results
@@ -61,6 +61,26 @@ Receipt: [`results/track_b_v3_1_receipts.json`](results/track_b_v3_1_receipts.js
 
 - **Honest limit:** `lam = 50.0, beta = 0.25` was under-dosed (`delta_w_frob = 4.22–6.60`, `edit_train = 1.3%–4.8%`), and **`edit_heldout` (`4.0%–4.8%`) did not beat shuffled placebo (`10.7%`)**. Zero-gradient Woodbury imprinting is verified **in-sample** (`64.04%` at `beta = 0.5, lam = 10.0`), while **held-out cross-question generalization remains unproven**.
 
+#### Track B v4 — Two-Sided Whitened-Spectrum Procrustes + Scale-Invariant Ridge & Domain Compile (`NVIDIA A100-SXM4-40GB`, `2,131.05s`, `~3.20` CUs)
+
+Receipt: [`results/track_b_v4_receipts.json`](results/track_b_v4_receipts.json). Cross-family `microsoft/phi-4` (`2db69c1c3e91`, `61.38%`, `+8.00 pp`) → `Qwen/Qwen2.5-3B-Instruct` (`aa8e72537993`, `53.37%`), `22` layers (`7..28`), `edit_train = 79`, `edit_unseen = 71`, `retain = 150`, `anchor = 150`, `8,000` aligned word-ending tokens. Mean `CKA_w`: **`factual = 0.7191`** vs **`domain_word_end = 0.3129`**. Exact two-sided whitened-spectrum Procrustes + scale-invariant ridge floor (`eye_frac = 0.05`) tested both factual Woodbury edits (`arm1–arm3`) and overdetermined `N = 8,000` word-ending domain compiles (`arm4–arm6`, `rank = 64`):
+
+| Arm | Overall (800) | `un400` | `edit_train` (79) | Reworded `rw` | Permuted `pm` | `edit_unseen` (71) | Retain (150) | Anchor (150) | CMS JSON | CMS F1 | Neg. Flips | Mean `dW` | Edit Sec |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `arm0_base` | 53.37% | 53.75% | 0.0% | 13.92% | 22.78% | 0.0% | 100.0% | 100.0% | 90.62% | 26.06% | 15.62% | 0.0 | 0.0s |
+| `arm1_imprint_lam2_placebo` | 25.87% | 25.75% | 18.99% | 22.78% | 24.05% | 30.99% | 25.33% | 22.67% | 0.0% | 0.0% | 0.0% | 4,798.28 | 103.84s |
+| **`arm2_imprint_lam2_real`** | **57.50%** | 50.75% | **77.22%** | **29.11%** | 17.72% | 23.94% | 88.67% | 83.33% | **87.50%** | **25.10%** | **12.50%** | 15.23 | 103.87s |
+| **`arm3_imprint_lam5_real`** | **56.63%** | 49.25% | **78.48%** | **32.91%** | 13.92% | 23.94% | **92.00%** | 81.33% | 84.38% | 22.52% | **12.50%** | 15.11 | 103.86s |
+| `arm4_domain_oproj_placebo` | 24.50% | 25.25% | 21.52% | 21.52% | 21.52% | 14.08% | 26.67% | 28.67% | 0.0% | 0.0% | 0.0% | 3,580.19 | 166.00s |
+| `arm5_domain_oproj_real` | 27.75% | 26.25% | 17.72% | 30.38% | 27.85% | 29.58% | 36.00% | 32.00% | 0.0% | 0.0% | 0.0% | 404.00 | 165.85s |
+| `arm6_domain_hybrid_real` | 28.50% | 28.25% | 26.58% | 29.11% | 31.65% | 29.58% | 32.67% | 28.67% | 0.0% | 0.0% | 0.0% | 162.46 | 373.35s |
+
+- **What worked (cross-family, zero gradients):** Fixing the rotation and ridge floor lifted `mean_delta_w_frob` from `4.22–6.60` (v3.1) to `15.11–15.23`. Across completely different model families and tokenizers (`Phi-4` → `Qwen2.5-3B`), **`arm2` lifted overall MedMCQA to `57.50%` (`+4.13 pp`), `edit_train` to `77.22%`, and reworded-stem paraphrase survival to `29.11%` (`+15.19 pp` vs `13.92%` base)** while keeping CMS JSON at `87.50%`, F1 at `25.10%`, and lowering negation flips (`15.62% → 12.50%`). **`arm3` reached `78.48%` `edit_train`, `32.91%` reworded paraphrase (`+18.99 pp`), and `92.00%` retain.** Both shuffled placebos (`arm1`, `arm4`) collapsed to `24.5%–25.9%` with `0.0%` JSON.
+- **Exact boundaries:**
+  1. **Option-permutation boundary:** `pm` dropped below base (`13.92%–17.72%` vs `22.78%` base), showing the edit tracks stem-to-letter routing rather than option-invariant clinical reasoning.
+  2. **Net unseen boundary:** Even though `edit_unseen` rose to `23.94%`, anchor slippage (`81.33%–83.33%`) pulled overall `un400` to `49.25%–50.75%` vs `53.75%` base — so **no net unseen-question gain yet**.
+  3. **Overdetermined word-ending domain compile (`arm5`, `arm6`) = clean negative:** Word-ending token states across disparate tokenizers aligned far worse (`CKA_w = 0.3129` vs `0.7191` factual), and omitting general-knowledge background keys over-dosed the update (`dW = 162.46–404.00`), collapsing accuracy to `27.75%–28.50%` with `0.0%` JSON.
+
 ---
 
 ## Historical v1 / v2 Baselines (Why Weight-Bank Borrowing Stalled)
@@ -108,7 +128,7 @@ Receipt: [`results/track_b_v3_1_receipts.json`](results/track_b_v3_1_receipts.js
 ```bash
 python3 -m unittest discover -s tests -v
 python3 colab/run_track_a_v3.py --dry-run-cpu
-python3 colab/run_track_b_v3.py --dry-run-cpu
+python3 colab/run_track_b_v4.py --dry-run-cpu
 python3 scripts/audit_public_repo.py
 python3 cms_verifier/score_submission.py --gold cms_verifier/gold_eval_36.jsonl --baseline header_echo --markdown-card
 ```

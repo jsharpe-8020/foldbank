@@ -229,7 +229,7 @@
     </section>
 
     <section class="card">
-      <h2>2. Track B v3 &amp; v3.1: Zero-Gradient Null-Space Imprinting (@nickvernij's Plato's Imprint)</h2>
+      <h2>2. Track B v3, v3.1 &amp; v4: Zero-Gradient Null-Space Imprinting (@nickvernij's Plato's Imprint)</h2>
       <p class="status-badge">Closed-form <code>float64</code> Woodbury <code>W_down</code> edit on <code>Qwen/Qwen2.5-3B-Instruct</code> &middot; <strong>0 gradients &middot; 0 extra params</strong></p>
       <h3>Track B v3 (In-Sample Imprinting, NVIDIA L4, <code>Qwen2.5-7B &rarr; Qwen2.5-3B</code>, <code>beta=0.5, lam=10, layers 7..28</code>)</h3>
       <div class="table-wrap">
@@ -279,9 +279,49 @@
         </table>
       </div>
       <p class="finding-note">
-        <strong>Honest limits:</strong> Track B v3 proved clean in-sample factual editing (<code>+6.17 pp</code> overall vs 3B, <code>+4.33 pp</code> vs 7B donor, placebo collapsed to <code>24.17%</code>) on L4 with a same-family donor.
+        <strong>Honest limits (v3 / v3.1):</strong> Track B v3 proved clean in-sample factual editing (<code>+6.17 pp</code> overall vs 3B, <code>+4.33 pp</code> vs 7B donor, placebo collapsed to <code>24.17%</code>) on L4 with a same-family donor.
         Track B v3.1 verified strong positive cross-family headroom on A100 (<code>microsoft/phi-4</code> <code>61.38%</code>, <code>+8.00 pp</code>; <code>Llama3-OpenBioLLM-8B</code> <code>57.63%</code>, <code>+4.25 pp</code>),
         but the conservative dose (<code>lam=50, beta=0.25</code>) was under-dosed (<code>edit_train 1.3%&ndash;4.8%</code>) and <strong>held-out cross-question generalization (<code>4.0%&ndash;4.8%</code>) did not beat shuffled placebo (<code>10.7%</code>)</strong>.
+      </p>
+      <h3>Track B v4 (Whitened-Spectrum Procrustes + Scale-Invariant Ridge &amp; Domain Compile, NVIDIA A100, 2,131.05s, ~3.20 CUs)</h3>
+      <p style="font-size:0.9rem;color:var(--ink-muted);margin:0 0 10px;">
+        Cross-family <code>microsoft/phi-4</code> (<code>61.38%</code>, <code>+8.00 pp</code>) &rarr; <code>Qwen2.5-3B-Instruct</code> (<code>53.37%</code>), 22 layers (<code>7..28</code>),
+        <code>edit_train=79</code>, <code>edit_unseen=71</code>, <code>retain=150</code>, <code>anchor=150</code>, 8,000 aligned word-ending tokens.
+        Mean <code>CKA_w</code>: <strong>factual = 0.7191</strong> vs <strong>domain_word_end = 0.3129</strong>. Receipt: <code>results/track_b_v4_receipts.json</code>.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Arm</th>
+              <th>Overall (800)</th>
+              <th><code>un400</code></th>
+              <th><code>edit_train</code></th>
+              <th>Reworded <code>rw</code></th>
+              <th>Permuted <code>pm</code></th>
+              <th><code>edit_unseen</code></th>
+              <th>Retain</th>
+              <th>Anchor</th>
+              <th>CMS JSON</th>
+              <th>F1</th>
+              <th>Neg. Flip</th>
+              <th>Mean <code>dW</code></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><code>arm0_base</code></td><td>53.37%</td><td>53.75%</td><td>0.0%</td><td>13.92%</td><td>22.78%</td><td>0.0%</td><td>100.0%</td><td>100.0%</td><td>90.62%</td><td>26.06%</td><td>15.62%</td><td>0.0</td></tr>
+            <tr><td><code>arm1_imprint_lam2_placebo</code></td><td>25.87%</td><td>25.75%</td><td>18.99%</td><td>22.78%</td><td>24.05%</td><td>30.99%</td><td>25.33%</td><td>22.67%</td><td>0.0%</td><td>0.0%</td><td>0.0%</td><td>4,798.28</td></tr>
+            <tr><td><code>arm2_imprint_lam2_real</code></td><td><strong>57.50%</strong></td><td>50.75%</td><td><strong>77.22%</strong></td><td><strong>29.11%</strong></td><td>17.72%</td><td>23.94%</td><td>88.67%</td><td>83.33%</td><td><strong>87.50%</strong></td><td><strong>25.10%</strong></td><td><strong>12.50%</strong></td><td>15.23</td></tr>
+            <tr><td><code>arm3_imprint_lam5_real</code></td><td><strong>56.63%</strong></td><td>49.25%</td><td><strong>78.48%</strong></td><td><strong>32.91%</strong></td><td>13.92%</td><td>23.94%</td><td><strong>92.00%</strong></td><td>81.33%</td><td>84.38%</td><td>22.52%</td><td><strong>12.50%</strong></td><td>15.11</td></tr>
+            <tr><td><code>arm4_domain_oproj_placebo</code></td><td>24.50%</td><td>25.25%</td><td>21.52%</td><td>21.52%</td><td>21.52%</td><td>14.08%</td><td>26.67%</td><td>28.67%</td><td>0.0%</td><td>0.0%</td><td>0.0%</td><td>3,580.19</td></tr>
+            <tr><td><code>arm5_domain_oproj_real</code></td><td>27.75%</td><td>26.25%</td><td>17.72%</td><td>30.38%</td><td>27.85%</td><td>29.58%</td><td>36.00%</td><td>32.00%</td><td>0.0%</td><td>0.0%</td><td>0.0%</td><td>404.00</td></tr>
+            <tr><td><code>arm6_domain_hybrid_real</code></td><td>28.50%</td><td>28.25%</td><td>26.58%</td><td>29.11%</td><td>31.65%</td><td>29.58%</td><td>32.67%</td><td>28.67%</td><td>0.0%</td><td>0.0%</td><td>0.0%</td><td>162.46</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="finding-note">
+        <strong>What v4 proved &amp; where it stopped:</strong> Exact two-sided whitened-spectrum Procrustes + scale-invariant ridge floor (<code>eye_frac=0.05</code>) fixed v3.1's under-dosing (<code>dW</code> 4.22&ndash;6.60 &rarr; 15.11&ndash;15.23) across distinct model families and tokenizers (<code>Phi-4 &rarr; Qwen2.5-3B</code>, zero gradients): <code>arm2</code> lifted overall MedMCQA to <strong>57.50% (+4.13 pp)</strong>, <code>edit_train</code> to <strong>77.22%</strong>, reworded-stem survival to <strong>29.11% (+15.19 pp vs 13.92% base)</strong>, kept CMS JSON at <strong>87.50%</strong> (F1 25.10%), and lowered negation flips (15.62% &rarr; 12.50%). <code>arm3</code> reached <strong>78.48%</strong> <code>edit_train</code>, <strong>32.91%</strong> reworded paraphrase, and <strong>92.00%</strong> retain. Both shuffled placebos collapsed (24.5%&ndash;25.9%, 0.0% JSON).
+        <strong>Exact limits:</strong> option-permutation dropped below base (13.92%&ndash;17.72% vs 22.78%), anchor slippage pulled net <code>un400</code> to 49.25%&ndash;50.75% vs 53.75% base, and the overdetermined <code>N=8,000</code> word-ending domain compile (<code>arm5</code>/<code>arm6</code>) collapsed (<code>27.75%&ndash;28.50%</code>, <code>0.0%</code> JSON, <code>CKA_w=0.3129</code>, over-dosed <code>dW=162.46&ndash;404.00</code> without general background keys).
       </p>
     </section>
 
@@ -323,7 +363,7 @@
       <h2>4. Verify Locally in &lt; 60 Seconds</h2>
       <pre>python3 -m unittest discover -s tests -v
 python3 colab/run_track_a_v3.py --dry-run-cpu
-python3 colab/run_track_b_v3.py --dry-run-cpu
+python3 colab/run_track_b_v4.py --dry-run-cpu
 python3 scripts/audit_public_repo.py
 python3 cms_verifier/score_submission.py --gold cms_verifier/gold_eval_36.jsonl --baseline header_echo --markdown-card</pre>
       <p style="margin-bottom:0;">

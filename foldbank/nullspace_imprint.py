@@ -41,9 +41,17 @@ def fit_trajectory_procrustes(
     h_anchor: torch.Tensor,
     h_donor: torch.Tensor,
     whiten_alpha: float = 0.5,
-    whiten_gamma: float = 1e-2,
+    whiten_gamma: float = 0.02,
+    match_spectrum: bool = True,
+    shuffle_seed: int | None = None,
 ) -> TrajectoryMap:
-    """Fit damped-whitened Orthogonal Procrustes map `donor -> anchor` (Plato's Imprint Eq. 01-02)."""
+    """Fit damped-whitened Orthogonal Procrustes map `donor -> anchor` (Plato's Imprint Eq. 01-02).
+
+    When `match_spectrum=True` (matching Vernij's `run_h60.py`), applies two-sided spectral
+    whitening in the shared SVD subspace `r = min(N-1, d_A, d_m)`:
+        M_raw = ((V_m * w_m) @ R) @ (V_a * w_a_fwd).T
+    so both rotation AND anisotropic cross-family eigenspectra are aligned.
+    """
     if h_anchor.ndim != 2 or h_donor.ndim != 2 or h_anchor.shape[0] != h_donor.shape[0]:
         raise ValueError(f"Expected matching [N, d] tensors, got {tuple(h_anchor.shape)} vs {tuple(h_donor.shape)}")
     ha = h_anchor.to(dtype=torch.float64)
@@ -52,36 +60,72 @@ def fit_trajectory_procrustes(
     mu_m = hm.mean(dim=0, keepdim=True)
     ha_c = ha - mu_a
     hm_c = hm - mu_m
+    if shuffle_seed is not None:
+        gen = torch.Generator(device="cpu").manual_seed(int(shuffle_seed))
+        perm = torch.randperm(ha_c.shape[0], generator=gen).to(ha_c.device)
+        ha_c_fit = ha_c[perm]
+    else:
+        ha_c_fit = ha_c
 
-    norm_a = torch.linalg.norm(ha_c).clamp_min(1e-12)
+    norm_a = torch.linalg.norm(ha_c_fit).clamp_min(1e-12)
     norm_m = torch.linalg.norm(hm_c).clamp_min(1e-12)
-    scale = float((norm_a / norm_m).item())
 
-    _, sa, vha = torch.linalg.svd(ha_c, full_matrices=False)
+    _, sa, vha = torch.linalg.svd(ha_c_fit, full_matrices=False)
     _, sm, vhm = torch.linalg.svd(hm_c, full_matrices=False)
     pr_a = _participation_ratio(sa)
     pr_m = _participation_ratio(sm)
-    cka_raw = _linear_cka(ha_c, hm_c)
+    cka_raw = _linear_cka(ha_c_fit, hm_c)
 
-    if whiten_alpha > 0.0:
-        ga = float(whiten_gamma) * sa.pow(2).mean().clamp_min(1e-12)
-        gm = float(whiten_gamma) * sm.pow(2).mean().clamp_min(1e-12)
-        wa = (sa.pow(2) + ga).pow(-0.5 * float(whiten_alpha))
-        wm = (sm.pow(2) + gm).pow(-0.5 * float(whiten_alpha))
-        ha_w = ((ha_c @ vha.T) * wa.unsqueeze(0)) @ vha
-        hm_w = ((hm_c @ vhm.T) * wm.unsqueeze(0)) @ vhm
+    if match_spectrum:
+        max_r = min(ha_c_fit.shape[0] - 1, ha_c_fit.shape[1], hm_c.shape[1], sa.numel(), sm.numel())
+        if max_r < 1:
+            raise ValueError("Need at least 2 aligned samples for match_spectrum=True")
+        va = vha[:max_r].T.contiguous()  # [d_A, r]
+        vm = vhm[:max_r].T.contiguous()  # [d_m, r]
+        sa_r = sa[:max_r]
+        sm_r = sm[:max_r]
+        if whiten_alpha > 0.0:
+            ga = float(whiten_gamma) * sa_r.pow(2).mean().clamp_min(1e-12)
+            gm = float(whiten_gamma) * sm_r.pow(2).mean().clamp_min(1e-12)
+            wa_inv = (sa_r.pow(2) + ga).pow(-0.5 * float(whiten_alpha))
+            wa_fwd = (sa_r.pow(2) + ga).pow(+0.5 * float(whiten_alpha))
+            wm = (sm_r.pow(2) + gm).pow(-0.5 * float(whiten_alpha))
+            aw = (hm_c @ vm) * wm.unsqueeze(0)        # [N, r]
+            bw = (ha_c_fit @ va) * wa_inv.unsqueeze(0)  # [N, r]
+            u, _s, vh = torch.linalg.svd(aw.T @ bw, full_matrices=False)
+            r_mat = u @ vh                            # [r, r]
+            m_raw = ((vm * wm.unsqueeze(0)) @ r_mat) @ (va * wa_fwd.unsqueeze(0)).T  # [d_m, d_A]
+            pred_tr = hm_c @ m_raw
+            scale = float((norm_a / torch.linalg.norm(pred_tr).clamp_min(1e-12)).item())
+            rot = m_raw
+            cka_w = _linear_cka(bw, aw @ r_mat)
+        else:
+            a_proj = hm_c @ vm
+            b_proj = ha_c_fit @ va
+            u, _s, vh = torch.linalg.svd(a_proj.T @ b_proj, full_matrices=False)
+            r_mat = u @ vh
+            scale = float((torch.linalg.norm(b_proj) / torch.linalg.norm(a_proj).clamp_min(1e-12)).item())
+            rot = (vm @ r_mat) @ va.T
+            cka_w = _linear_cka(b_proj, a_proj @ r_mat)
     else:
-        ha_w = ha_c
-        hm_w = hm_c
-
-    # Cross-covariance [d_m, d_A] so R = U V^T maps donor row vectors -> anchor space
-    cov = hm_w.T @ ha_w
-    u, _s, vh = torch.linalg.svd(cov, full_matrices=False)
-    rot = u @ vh  # [d_m, d_A]
+        scale = float((norm_a / norm_m).item())
+        if whiten_alpha > 0.0:
+            ga = float(whiten_gamma) * sa.pow(2).mean().clamp_min(1e-12)
+            gm = float(whiten_gamma) * sm.pow(2).mean().clamp_min(1e-12)
+            wa = (sa.pow(2) + ga).pow(-0.5 * float(whiten_alpha))
+            wm = (sm.pow(2) + gm).pow(-0.5 * float(whiten_alpha))
+            ha_w = ((ha_c_fit @ vha.T) * wa.unsqueeze(0)) @ vha
+            hm_w = ((hm_c @ vhm.T) * wm.unsqueeze(0)) @ vhm
+        else:
+            ha_w = ha_c_fit
+            hm_w = hm_c
+        cov = hm_w.T @ ha_w
+        u, _s, vh = torch.linalg.svd(cov, full_matrices=False)
+        rot = u @ vh  # [d_m, d_A]
+        cka_w = _linear_cka(ha_w, hm_w @ rot)
 
     proj = mu_a + scale * (hm_c @ rot)
-    ev = float(1.0 - (ha - proj).pow(2).sum().item() / ha_c.pow(2).sum().clamp_min(1e-12).item())
-    cka_w = _linear_cka(ha_w, hm_w @ rot)
+    ev = float(1.0 - (mu_a + ha_c_fit - proj).pow(2).sum().item() / ha_c_fit.pow(2).sum().clamp_min(1e-12).item())
     return TrajectoryMap(
         mu_anchor=mu_a,
         mu_donor=mu_m,
@@ -105,22 +149,20 @@ def solve_woodbury_nullspace_delta(
     lam: float = 10.0,
     mu: float = 1.0,
     shuffle_seed: int | None = None,
+    scale_invariant_mu: bool = False,
+    eye_frac: float = 0.05,
 ) -> torch.Tensor:
     """Solve exact Plato's Imprint / AlphaEdit objective in `float64` via Woodbury push-through.
 
     Minimizes:
-        ||DeltaW @ K_edit - R_gap||_F^2 + lam * ||DeltaW @ B_bg||_F^2 + mu * ||DeltaW||_F^2
+        ||DeltaW @ K_edit - R_gap||_F^2 + lam * ||DeltaW @ B_bg||_F^2 + mu_eff * ||DeltaW||_F^2
 
-    Shapes (column-vector convention matching Vernij Eq. 04):
-        k_edit: `[d_ff, m]`
-        r_gap:  `[d_model, m]`
-        b_bg:   `[d_ff, n_bg]` (already normalized, e.g. `N_bg^{-1/2} * K_bg`) or None
-    Returns:
-        `DeltaW` of shape `[d_model, d_ff]` in `float64`.
+    When `scale_invariant_mu=True`, sets `mu_eff = max(1e-4, lam * bg_energy * eye_frac)` per
+    Vernij's `run_h60.py`, where `bg_energy = ||B_bg||_F^2 / d_ff + 1e-6`.
     """
     if k_edit.ndim != 2 or r_gap.ndim != 2 or k_edit.shape[1] != r_gap.shape[1]:
         raise ValueError(f"Shape mismatch: k_edit={tuple(k_edit.shape)}, r_gap={tuple(r_gap.shape)}")
-    if mu <= 0.0:
+    if not scale_invariant_mu and mu <= 0.0:
         raise ValueError(f"mu must be > 0, got {mu}")
 
     k64 = k_edit.to(dtype=torch.float64)
@@ -135,12 +177,16 @@ def solve_woodbury_nullspace_delta(
             raise ValueError(f"b_bg row mismatch: {b_bg.shape[0]} != {k64.shape[0]}")
         b64 = b_bg.to(dtype=torch.float64, device=k64.device)
         a_mat = torch.cat([k64, (float(lam) ** 0.5) * b64], dim=1)  # [d_ff, m + n_bg]
+        bg_energy = float((b64.pow(2).sum() / float(b64.shape[0])).item()) + 1e-6
     else:
         a_mat = k64
+        bg_energy = float((k64.pow(2).sum() / float(k64.shape[0])).item()) + 1e-6
+
+    mu_eff = max(1e-4, float(lam) * bg_energy * float(eye_frac)) if scale_invariant_mu else float(mu)
 
     n_cols = a_mat.shape[1]
     eye = torch.eye(n_cols, dtype=torch.float64, device=a_mat.device)
-    gram = a_mat.T @ a_mat + float(mu) * eye
+    gram = a_mat.T @ a_mat + mu_eff * eye
     rhs = a_mat.T @ k64
     try:
         chol = torch.linalg.cholesky(gram)
@@ -148,7 +194,68 @@ def solve_woodbury_nullspace_delta(
     except RuntimeError:
         z = torch.linalg.solve(gram + 1e-8 * eye, rhs)
     dual_k = k64 - a_mat @ z  # [d_ff, m]
-    return (1.0 / float(mu)) * (r64 @ dual_k.T)
+    return (1.0 / mu_eff) * (r64 @ dual_k.T)
+
+
+def solve_overdetermined_domain_delta(
+    k_dom: torch.Tensor,
+    r_gap: torch.Tensor,
+    b_bg: torch.Tensor | None = None,
+    lam: float = 5.0,
+    mu: float | None = None,
+    eye_frac: float = 0.05,
+    rank: int | None = 64,
+    shuffle_seed: int | None = None,
+) -> torch.Tensor:
+    """Primal `(d_in x d_in)` overdetermined ridge/null-space solve with optional low-rank SVD cap.
+
+    Designed for multi-token domain compilation where `N_tokens >> d_in` (generalizing beyond
+    single-fact memorization). Minimizes:
+        ||DeltaW @ K_dom - R_gap||_F^2 + lam * ||DeltaW @ B_bg||_F^2 + mu_eff * ||DeltaW||_F^2
+
+    Shapes:
+        k_dom: `[d_in, n_dom]`
+        r_gap: `[d_out, n_dom]`
+        b_bg:  `[d_in, n_bg]` (already normalized) or None
+    Returns:
+        `DeltaW` of shape `[d_out, d_in]` in `float64` (truncated to `rank` singular modes if set).
+    """
+    if k_dom.ndim != 2 or r_gap.ndim != 2 or k_dom.shape[1] != r_gap.shape[1]:
+        raise ValueError(f"Shape mismatch: k_dom={tuple(k_dom.shape)}, r_gap={tuple(r_gap.shape)}")
+
+    k64 = k_dom.to(dtype=torch.float64)
+    r64 = r_gap.to(dtype=torch.float64)
+    d_in = k64.shape[0]
+    if shuffle_seed is not None:
+        gen = torch.Generator(device="cpu").manual_seed(int(shuffle_seed))
+        perm = torch.randperm(r64.shape[1], generator=gen).to(r64.device)
+        r64 = r64[:, perm]
+
+    lhs = k64 @ k64.T
+    if b_bg is not None and b_bg.numel() > 0:
+        if b_bg.shape[0] != d_in:
+            raise ValueError(f"b_bg row mismatch: {b_bg.shape[0]} != {d_in}")
+        b64 = b_bg.to(dtype=torch.float64, device=k64.device)
+        lhs = lhs + float(lam) * (b64 @ b64.T)
+        energy = float((b64.pow(2).sum() / float(d_in)).item()) + 1e-6
+    else:
+        energy = float((k64.pow(2).sum() / float(d_in)).item()) + 1e-6
+
+    mu_eff = float(mu) if (mu is not None and mu > 0.0) else max(1e-4, float(lam) * energy * float(eye_frac))
+    eye = torch.eye(d_in, dtype=torch.float64, device=k64.device)
+    lhs = lhs + mu_eff * eye
+    rhs = k64 @ r64.T  # [d_in, d_out]
+    try:
+        chol = torch.linalg.cholesky(lhs)
+        dw_t = torch.cholesky_solve(rhs, chol)
+    except RuntimeError:
+        dw_t = torch.linalg.solve(lhs + 1e-8 * eye, rhs)
+    dw = dw_t.T  # [d_out, d_in]
+
+    if rank is not None and 0 < rank < min(dw.shape[0], dw.shape[1]):
+        u, s, vh = torch.linalg.svd(dw, full_matrices=False)
+        dw = (u[:, :rank] * s[:rank].unsqueeze(0)) @ vh[:rank, :]
+    return dw
 
 
 def normalize_background_keys(k_bg: torch.Tensor) -> torch.Tensor:

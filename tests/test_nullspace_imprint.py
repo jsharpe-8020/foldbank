@@ -11,6 +11,7 @@ from foldbank import (
     fit_trajectory_procrustes,
     make_combined_json_background_keys,
     normalize_background_keys,
+    solve_overdetermined_domain_delta,
     solve_woodbury_nullspace_delta,
 )
 
@@ -145,6 +146,51 @@ class TestNullspaceImprint(unittest.TestCase):
         self.assertEqual(tok.padding_side, "right")
         self.assertLess(float((k1 - kb).abs().max().item()), 1e-5)
         self.assertLess(float((h1 - hb).abs().max().item()), 1e-5)
+
+    def test_whitened_spectrum_procrustes_recovers_anisotropic_transform(self) -> None:
+        torch.manual_seed(101)
+        n, d_a, d_m = 240, 12, 20
+        # Anisotropic anchor spectrum (10x stretched leading modes)
+        ha = torch.randn((n, d_a), dtype=torch.float64) * torch.logspace(1.0, 0.0, d_a, dtype=torch.float64) + 0.8
+        q, _ = torch.linalg.qr(torch.randn((d_m, d_a), dtype=torch.float64), mode="reduced")
+        # Stretched donor with different per-axis scaling inside the shared subspace
+        stretch = torch.logspace(-0.5, 0.8, d_a, dtype=torch.float64)
+        hm = ((ha - ha.mean(0, keepdim=True)) * stretch) @ q.T - 1.2
+        tmap_exact = fit_trajectory_procrustes(ha, hm, whiten_alpha=1.0, whiten_gamma=1e-6, match_spectrum=True)
+        err_exact = float((tmap_exact.project(hm) - ha).norm().item() / (ha - ha.mean(0, keepdim=True)).norm().item())
+        self.assertLess(err_exact, 1e-4)
+        self.assertGreater(tmap_exact.diagnostics["explained_var"], 0.9999)
+
+        tmap_real = fit_trajectory_procrustes(ha, hm, whiten_alpha=0.5, whiten_gamma=0.02, match_spectrum=True)
+        tmap_shuf = fit_trajectory_procrustes(ha, hm, whiten_alpha=0.5, whiten_gamma=0.02, match_spectrum=True, shuffle_seed=99)
+        pred_real = tmap_real.project(hm)
+        err_real = float((pred_real - ha).norm().item() / (ha - ha.mean(0, keepdim=True)).norm().item())
+        self.assertLess(err_real, 0.50)
+        self.assertGreater(tmap_real.diagnostics["explained_var"], 0.80)
+        self.assertLess(tmap_shuf.diagnostics["explained_var"], 0.25)
+
+    def test_overdetermined_domain_delta_matches_normal_equation_and_rank_cap(self) -> None:
+        torch.manual_seed(202)
+        d_in, d_out, n_dom, n_bg = 16, 20, 200, 40
+        k_dom = torch.randn((d_in, n_dom), dtype=torch.float64)
+        r_gap = torch.randn((d_out, n_dom), dtype=torch.float64)
+        b_bg = normalize_background_keys(torch.randn((d_in, n_bg), dtype=torch.float64))
+        lam, mu = 5.0, 0.7
+
+        dw_primal = solve_overdetermined_domain_delta(k_dom, r_gap, b_bg, lam=lam, mu=mu, rank=None)
+        lhs = k_dom @ k_dom.T + lam * (b_bg @ b_bg.T) + mu * torch.eye(d_in, dtype=torch.float64)
+        dw_brute = (r_gap @ k_dom.T) @ torch.linalg.inv(lhs)
+        self.assertLess(float((dw_primal - dw_brute).abs().max().item()), 1e-10)
+
+        dw_rank4 = solve_overdetermined_domain_delta(k_dom, r_gap, b_bg, lam=lam, mu=mu, rank=4)
+        self.assertLessEqual(int(torch.linalg.matrix_rank(dw_rank4).item()), 4)
+
+        dw_shuf = solve_overdetermined_domain_delta(k_dom, r_gap, b_bg, lam=lam, mu=mu, rank=4, shuffle_seed=7)
+        self.assertFalse(torch.allclose(dw_rank4, dw_shuf))
+
+        # Scale-invariant Woodbury mu check
+        dw_inv = solve_woodbury_nullspace_delta(k_dom[:, :10], r_gap[:, :10], b_bg, lam=2.0, scale_invariant_mu=True, eye_frac=0.05)
+        self.assertTrue(torch.isfinite(dw_inv).all())
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ TQDM_LINE_RE = re.compile(r"^\s*\d+%\|")
 
 def _find_latest_ipynb(track: str) -> Path:
     downloads = Path.home() / "Downloads"
-    suffix = f"track_{track}" if "_v3" in track else f"track_{track}_v2"
+    suffix = f"track_{track}" if ("_v3" in track or "_v4" in track) else f"track_{track}_v2"
     pattern = f"*{suffix}*.ipynb"
     matches = sorted(downloads.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
     if not matches:
@@ -173,6 +173,20 @@ def extract_ipynb(
         out_path = results_dir / "track_b_v3_1_receipts.json"
         out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         written_files.append(str(out_path))
+    elif track == "b_v4":
+        raw_json = _extract_between(
+            full_text,
+            "=== TRACK_B_V4_RECEIPT_JSON_START ===",
+            "=== TRACK_B_V4_RECEIPT_JSON_END ===",
+        )
+        if raw_json is None:
+            raise ValueError(f"Missing Track B v4 receipt markers in {ipynb_path}; log written to {log_out}")
+        payload = json.loads(raw_json)
+        if payload.get("version") != "v4" or not payload.get("arms"):
+            raise ValueError("Invalid Track B v4 receipt payload")
+        out_path = results_dir / "track_b_v4_receipts.json"
+        out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        written_files.append(str(out_path))
     else:
         raise ValueError(f"Unsupported track {track!r}")
 
@@ -186,14 +200,14 @@ def extract_ipynb(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--track", choices=("a", "b", "a_v3", "b_v3", "a_v3_1", "b_v3_1"), required=True)
+    ap.add_argument("--track", choices=("a", "b", "a_v3", "b_v3", "a_v3_1", "b_v3_1", "b_v4"), required=True)
     ap.add_argument("--ipynb", type=Path, default=None)
     ap.add_argument("--results-dir", type=Path, default=DEFAULT_RESULTS_DIR)
     ap.add_argument("--log-out", type=Path, default=None)
     args = ap.parse_args()
 
     ipynb_path = args.ipynb or _find_latest_ipynb(args.track)
-    log_name = f"track_{args.track}_run_log.txt" if "_v3" in args.track else f"track_{args.track}_v2_run_log.txt"
+    log_name = f"track_{args.track}_run_log.txt" if ("_v3" in args.track or "_v4" in args.track) else f"track_{args.track}_v2_run_log.txt"
     log_out = args.log_out or (DEFAULT_DIST_DIR / log_name)
     summary = extract_ipynb(args.track, ipynb_path, args.results_dir, log_out)
     print(json.dumps(summary, indent=2))

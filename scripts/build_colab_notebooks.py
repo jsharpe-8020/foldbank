@@ -277,6 +277,22 @@ def main() -> int:
     out_b_v3_1 = DIST_DIR / "track_b_v3_1_selfcontained.ipynb"
     out_b_v3_1.write_text(json.dumps(nb_b_v3_1, indent=2), encoding="utf-8")
 
+    nb_b_v4 = _make_notebook(
+        title="FoldBank Track B v4 (Whitened-Spectrum Plato's Imprint + Overdetermined Domain Compile)",
+        description="Runs Track B v4 on A100: two-sided whitened-spectrum Procrustes (Phi-4 -> Qwen2.5-3B), scale-invariant Woodbury null-space imprinting (lam=2,5; beta=0.8), and overdetermined multi-token primal domain compile (o_proj + down_proj, rank=64) across 0%-overlap MedMCQA train/unseen/paraphrase/permuted splits plus cms_verifier scoring.",
+        bundle_b64=b64,
+        runner_cmd=[
+            "/content/foldbank/colab/run_track_b_v4.py",
+            "--work-dir",
+            "/content/foldbank_work",
+            "--no-mount",
+            "--no-unassign",
+        ],
+        out_zip="/content/track_b_v4_results.zip",
+    )
+    out_b_v4 = DIST_DIR / "track_b_v4_selfcontained.ipynb"
+    out_b_v4.write_text(json.dumps(nb_b_v4, indent=2), encoding="utf-8")
+
     print(f"Built {BUNDLE_PATH} ({len(raw_zip)} bytes)")
     print(f"Built {out_a} ({out_a.stat().st_size} bytes)")
     print(f"Built {out_b} ({out_b.stat().st_size} bytes)")
@@ -286,6 +302,7 @@ def main() -> int:
     print(f"Built {out_b_v3} ({out_b_v3.stat().st_size} bytes)")
     print(f"Built {out_a_v3_1} ({out_a_v3_1.stat().st_size} bytes)")
     print(f"Built {out_b_v3_1} ({out_b_v3_1.stat().st_size} bytes)")
+    print(f"Built {out_b_v4} ({out_b_v4.stat().st_size} bytes)")
     return 0
 
 
