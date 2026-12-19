@@ -29,6 +29,42 @@ def _load_json(path: Path) -> dict[str, Any] | None:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _render_track_a_v2(data: dict[str, Any] | None) -> str:
+    if not data:
+        return '<p class="status-badge">Track A v2 status: <strong>Pending</strong></p>'
+    rows = []
+    for s in data.get("summaries", []):
+        runs = s.get("runs", [])
+        secs = [r.get("train_seconds", 0.0) for r in runs]
+        avg_s = f"{sum(secs)/len(secs):.1f}s" if secs else "N/A"
+        rows.append(
+            "<tr>"
+            f"<td><code>{html.escape(str(s['arm']))}</code></td>"
+            f"<td>{int(s['num_donors'])}</td>"
+            f"<td><code>{html.escape(str(s['lr_scale_mode']))}</code></td>"
+            f"<td>{'Yes' if s.get('warm_start') else 'No'}</td>"
+            f"<td>{len(s['seeds'])}</td>"
+            f"<td><strong>{s['mean_test_ppl']:.2f}</strong> &plusmn; {s['std_test_ppl']:.2f}</td>"
+            f"<td>{s.get('mean_test_bpb', 0.0):.5f}</td>"
+            f"<td>{avg_s}</td>"
+            "</tr>"
+        )
+    return (
+        f'<p class="status-badge">Status: <strong>{html.escape(str(data.get("status", "verified")))}</strong> '
+        f'| GPU: {html.escape(str(data.get("gpu_profile", {}).get("gpu_name", "N/A")))} '
+        f'| Wall clock: {data.get("wall_clock_seconds", 0)}s '
+        '| 19/19 folded across all 49 layers (<code>0</code> extra params, <code>max_abs_diff = 0.00e+00</code>)</p>'
+        '<div class="table-wrap"><table><thead><tr><th>Arm</th><th>Donors</th><th>Bank LR</th><th>Warm-Start</th><th>Seeds</th><th>Test PPL (mean &plusmn; std)</th><th>Mean bpb</th><th>Train Time/Run</th></tr></thead>'
+        f"<tbody>{''.join(rows)}</tbody></table></div>"
+        '<p class="finding-note"><strong>Key Decomposition (Track A v2, Closed Gaps):</strong> '
+        'With compact 8,192 BPE vocab (80.1% params in hooked layers), all 7 projections, <code>\\n</code>-sink + whitened Procrustes, and intact warm-start, '
+        '<code>real_donors_5_warmstart</code> reached <strong>47.33</strong> (&minus;3.08 vs <code>scratch</code> 50.41). '
+        'Yet the zero-knowledge <code>random_orthogonal_5_warmstart</code> placebo already delivered <strong>&minus;2.24 (73%)</strong> of that drop (48.17), '
+        'leaving a seed-noisy &minus;0.84 (27%) delta where 69.0% of borrowed Frobenius norm routed back to the anchor model (<code>SmolLM2-360M</code>) and training ran 6.7&times; slower (453.9s vs 67.6s). '
+        'Without warm-start, both <code>real_donors_5</code> (49.24) and <code>real_donors_11_inv_m</code> (49.12) failed to beat <code>random_orthogonal_5</code> (49.03).</p>'
+    )
+
+
 def _render_track_a(data: dict[str, Any] | None) -> str:
     if not data:
         return (
@@ -156,6 +192,7 @@ def _render_track_b(data: dict[str, Any] | None) -> str:
 
 
 def build_html() -> str:
+    track_a_v2 = _load_json(RESULTS_DIR / "track_a_v2_receipts.json")
     track_a = _load_json(RESULTS_DIR / "track_a_receipts.json")
     track_b = _load_json(RESULTS_DIR / "track_b_receipts.json")
 
@@ -308,18 +345,24 @@ def build_html() -> str:
     </section>
 
     <section class="card">
-      <h2>2. Track A: 15.7M WikiText-103 Multi-Seed Reproduction + Null Control</h2>
+      <h2>2. Track A v2: Closed-Gap 15.8M WikiText-103 Matrix (All 7 Projections + Warm-Start Decomposition)</h2>
+      {_render_track_a_v2(track_a_v2)}
+      <h3>Historical v1 Baseline (50,257 GPT-2 Vocab, <code>o_proj</code> + <code>down_proj</code> Only)</h3>
       {_render_track_a(track_a)}
     </section>
 
     <section class="card">
       <h2>3. Track B: Qwen2.5-3B (bf16) on Federal CMS Medicare Rules (Cleaned-32)</h2>
       {_render_track_b(track_b)}
+      <p class="finding-note"><strong>Track B v2 Status:</strong> On <code>Qwen2.5-3B-Instruct</code>, adding <code>\\n</code>-sink + damped-whitened Procrustes raised anchor participation ratio to <code>PR_a = 19.55</code> across all 84 hooked matrices per donor (<code>Mistral-7B-v0.3 CKA_w = 0.510</code>, <code>BioMistral-7B = 0.460</code>, <code>Phi-3.5-mini = 0.455</code>, <code>Granite-3.1-2B = 0.353</code>); <code>run_track_b_v2.py</code> is patched for optional closed-gap reruns.</p>
     </section>
 
     <section class="card">
       <h2>4. Verify Locally in &lt; 60 Seconds (Stdlib + CPU Tests)</h2>
       <pre>python3 -m unittest discover -s tests -v
+python3 colab/run_track_a_v2.py --dry-run-cpu
+python3 colab/run_track_b_v2.py --dry-run-cpu
+python3 scripts/audit_public_repo.py
 python3 cms_verifier/score_submission.py --gold cms_verifier/gold_eval_36.jsonl --baseline header_echo --markdown-card</pre>
       <p>
         Related work: <a href="https://jsharpe-8020.github.io/cms-medicare-policy-audit/explorer/">1,030-LCD Medicare Explorer</a> &middot;

@@ -11,5 +11,7 @@ dist/
 donor_bank/
 checkpoints/
 colab_launch_status.md
+colab_v2_status.md
+colab_v2_status*.bak
 debrief/
 CLAUDE.md

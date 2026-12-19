@@ -22,6 +22,8 @@ def build_bundle() -> bytes:
                 continue
             if any(part in {".git", ".venv", "dist", "__pycache__", "results"} for part in p.parts):
                 continue
+            if p.name in {"colab_v2_status.md", "colab_launch_status.md"}:
+                continue
             if p.suffix in {".safetensors", ".bin", ".pt", ".pth", ".pyc"}:
                 continue
             zf.write(p, p.relative_to(REPO_ROOT))
@@ -93,7 +95,9 @@ try:
         except Exception as dl_exc:
             print('Note: browser download skipped:', dl_exc, flush=True)
 except Exception:
+    print('=== NOTEBOOK_ERROR_START ===', flush=True)
     traceback.print_exc()
+    print('=== NOTEBOOK_ERROR_END ===', flush=True)
     sys.stdout.flush()
     sys.stderr.flush()
     try:
@@ -172,9 +176,47 @@ def main() -> int:
     out_b = DIST_DIR / "track_b_selfcontained.ipynb"
     out_a.write_text(json.dumps(nb_a, indent=2), encoding="utf-8")
     out_b.write_text(json.dumps(nb_b, indent=2), encoding="utf-8")
+
+    nb_a_v2 = _make_notebook(
+        title="FoldBank Track A v2 (Closed-Gap Self-Contained)",
+        description="Runs Track A v2 (8192 BPE, 80.1% params hooked across all 7 projections, newline sink + whitened Procrustes, warm-start & random-orthogonal placebo controls), saves track_a_v2_receipts.json, downloads results zip, and unassigns GPU runtime.",
+        bundle_b64=b64,
+        runner_cmd=[
+            "/content/foldbank/colab/run_track_a_v2.py",
+            "--work-dir",
+            "/content/foldbank_work",
+            "--gate2-first",
+            "--no-mount",
+            "--no-unassign",
+        ],
+        out_zip="/content/track_a_v2_results.zip",
+    )
+    nb_b_v2 = _make_notebook(
+        title="FoldBank Track B v2 (Closed-Gap Self-Contained)",
+        description="Runs Track B v2 on Qwen2.5-3B-Instruct bf16 (newline sink + whitened Procrustes + all 7 projections across layers 24..35 = 84 hooked modules), folds to 0 extra params, scores via untouched verifier, downloads results zip, and unassigns GPU runtime.",
+        bundle_b64=b64,
+        runner_cmd=[
+            "/content/foldbank/colab/run_track_b_v2.py",
+            "--work-dir",
+            "/content/foldbank_work",
+            "--sft-steps",
+            "120",
+            "--grpo-steps",
+            "40",
+            "--no-mount",
+            "--no-unassign",
+        ],
+        out_zip="/content/track_b_v2_results.zip",
+    )
+    out_a_v2 = DIST_DIR / "track_a_v2_selfcontained.ipynb"
+    out_b_v2 = DIST_DIR / "track_b_v2_selfcontained.ipynb"
+    out_a_v2.write_text(json.dumps(nb_a_v2, indent=2), encoding="utf-8")
+    out_b_v2.write_text(json.dumps(nb_b_v2, indent=2), encoding="utf-8")
     print(f"Built {BUNDLE_PATH} ({len(raw_zip)} bytes)")
     print(f"Built {out_a} ({out_a.stat().st_size} bytes)")
     print(f"Built {out_b} ({out_b.stat().st_size} bytes)")
+    print(f"Built {out_a_v2} ({out_a_v2.stat().st_size} bytes)")
+    print(f"Built {out_b_v2} ({out_b_v2.stat().st_size} bytes)")
     return 0
 
 

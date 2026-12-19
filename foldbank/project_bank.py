@@ -171,3 +171,276 @@ def save_donor_bank_safetensors(
 def load_donor_bank_safetensors(path: Path, device: str | torch.device = "cpu") -> dict[str, torch.Tensor]:
     """Load a projected donor bank safetensors file."""
     return load_file(str(path), device=str(device))
+
+
+def extract_donor_block_weights(layer: Any, model_config: Any = None) -> dict[str, torch.Tensor]:
+    """Extract standard or fused 7-projection weights `{q,k,v,o,gate,up,down}_proj` from a layer."""
+    weights: dict[str, torch.Tensor] = {}
+
+    attn = getattr(layer, "self_attn", None) or getattr(layer, "attn", None)
+    if attn is not None:
+        qkv = getattr(attn, "qkv_proj", None)
+        if qkv is not None and hasattr(qkv, "weight"):
+            w_qkv = qkv.weight.detach()
+            n_h = getattr(model_config, "num_attention_heads", None) if model_config is not None else None
+            n_kv = getattr(model_config, "num_key_value_heads", n_h) if model_config is not None else n_h
+            d_hid = getattr(model_config, "hidden_size", w_qkv.shape[1]) if model_config is not None else w_qkv.shape[1]
+            if n_h and n_kv:
+                hd = d_hid // int(n_h)
+                q_dim = int(n_h) * hd
+                kv_dim = int(n_kv) * hd
+                if q_dim + 2 * kv_dim == w_qkv.shape[0]:
+                    q_w, k_w, v_w = torch.split(w_qkv, [q_dim, kv_dim, kv_dim], dim=0)
+                    weights["q_proj"] = q_w
+                    weights["k_proj"] = k_w
+                    weights["v_proj"] = v_w
+        for key, aliases in (
+            ("q_proj", ("q_proj",)),
+            ("k_proj", ("k_proj",)),
+            ("v_proj", ("v_proj",)),
+            ("o_proj", ("o_proj", "out_proj", "c_proj")),
+        ):
+            if key in weights:
+                continue
+            for attr in aliases:
+                mod = getattr(attn, attr, None)
+                if mod is not None and hasattr(mod, "weight"):
+                    weights[key] = mod.weight.detach()
+                    break
+
+    mlp = getattr(layer, "mlp", None) or getattr(layer, "feed_forward", None)
+    if mlp is not None:
+        gu = getattr(mlp, "gate_up_proj", None)
+        if gu is not None and hasattr(gu, "weight"):
+            w_gu = gu.weight.detach()
+            if w_gu.shape[0] % 2 == 0:
+                g_w, u_w = torch.chunk(w_gu, 2, dim=0)
+                weights["gate_proj"] = g_w
+                weights["up_proj"] = u_w
+        for key, aliases in (
+            ("gate_proj", ("gate_proj", "w1")),
+            ("up_proj", ("up_proj", "w3")),
+            ("down_proj", ("down_proj", "w2", "c_proj")),
+        ):
+            if key in weights:
+                continue
+            for attr in aliases:
+                mod = getattr(mlp, attr, None)
+                if mod is not None and hasattr(mod, "weight"):
+                    weights[key] = mod.weight.detach()
+                    break
+
+    return weights
+
+
+def _select_and_pack_head_blocks(
+    row_matrices: list[torch.Tensor],
+    col_matrices: list[torch.Tensor],
+    src_heads: int | None,
+    target_dim: int,
+    target_heads: int | None,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Pack intact multi-head blocks jointly across paired input/output projections."""
+    ref_dim = row_matrices[0].shape[0] if row_matrices else col_matrices[0].shape[1]
+    if (
+        src_heads is None
+        or target_heads is None
+        or src_heads <= 0
+        or target_heads <= 0
+        or ref_dim % src_heads != 0
+        or target_dim % target_heads != 0
+    ):
+        # Clean fallback preserving top-norm rows/columns jointly
+        scores = torch.zeros(ref_dim, dtype=torch.float64, device=(row_matrices[0] if row_matrices else col_matrices[0]).device)
+        for m in row_matrices:
+            scores = scores + m.pow(2).sum(dim=1)
+        for m in col_matrices:
+            scores = scores + m.pow(2).sum(dim=0)
+        k_keep = min(ref_dim, target_dim)
+        idx, _ = torch.sort(torch.topk(scores, k=k_keep, largest=True).indices)
+        out_r = []
+        for m in row_matrices:
+            buf = torch.zeros((target_dim, m.shape[1]), dtype=m.dtype, device=m.device)
+            buf[:k_keep, :] = m[idx, :]
+            out_r.append(buf)
+        out_c = []
+        for m in col_matrices:
+            buf = torch.zeros((m.shape[0], target_dim), dtype=m.dtype, device=m.device)
+            buf[:, :k_keep] = m[:, idx]
+            out_c.append(buf)
+        return out_r, out_c
+
+    src_hd = ref_dim // src_heads
+    tgt_hd = target_dim // target_heads
+    ref_dev = (row_matrices[0] if row_matrices else col_matrices[0]).device
+    head_scores = torch.zeros(src_heads, dtype=torch.float64, device=ref_dev)
+    for m in row_matrices:
+        head_scores = head_scores + m.view(src_heads, src_hd, m.shape[1]).pow(2).sum(dim=(1, 2))
+    for m in col_matrices:
+        head_scores = head_scores + m.view(m.shape[0], src_heads, src_hd).pow(2).sum(dim=(0, 2))
+
+    k_heads = min(src_heads, target_heads)
+    head_idx, _ = torch.sort(torch.topk(head_scores, k=k_heads, largest=True).indices)
+    copy_hd = min(src_hd, tgt_hd)
+
+    out_r: list[torch.Tensor] = []
+    for m in row_matrices:
+        src_view = m.view(src_heads, src_hd, m.shape[1])[head_idx, :copy_hd, :]
+        buf = torch.zeros((target_heads, tgt_hd, m.shape[1]), dtype=m.dtype, device=m.device)
+        buf[:k_heads, :copy_hd, :] = src_view
+        out_r.append(buf.reshape(target_dim, m.shape[1]))
+
+    out_c: list[torch.Tensor] = []
+    for m in col_matrices:
+        src_view = m.view(m.shape[0], src_heads, src_hd)[:, head_idx, :copy_hd]
+        buf = torch.zeros((m.shape[0], target_heads, tgt_hd), dtype=m.dtype, device=m.device)
+        buf[:, :k_heads, :copy_hd] = src_view
+        out_c.append(buf.reshape(m.shape[0], target_dim))
+
+    return out_r, out_c
+
+
+def project_donor_block_all7(
+    block_weights: Mapping[str, torch.Tensor],
+    r_m: torch.Tensor,
+    target_dims: Mapping[str, int],
+    donor_n_heads: int | None = None,
+    donor_n_kv_heads: int | None = None,
+    save_dtype: torch.dtype = torch.bfloat16,
+) -> dict[str, torch.Tensor]:
+    """Project all 7 donor block matrices with coordinated intact attention-head and SwiGLU packing."""
+    d_a, d_m = r_m.shape
+    r64 = r_m.to(dtype=torch.float64, device="cpu")
+    target_d = int(target_dims["d_model"])
+    if target_d != d_a:
+        raise ValueError(f"target d_model={target_d} must match r_m.shape[0]={d_a}")
+
+    target_q_dim = int(target_dims.get("q_out_dim", target_d))
+    target_kv_dim = int(target_dims.get("kv_out_dim", target_d))
+    target_ff = int(target_dims["d_ff"])
+    target_nh = int(target_dims.get("n_heads", 0)) or None
+    target_nkv = int(target_dims.get("n_kv_heads", 0)) or None
+
+    out: dict[str, torch.Tensor] = {}
+
+    # 1. Coordinated Q + O intact attention-head packing
+    q_rot = block_weights["q_proj"].detach().cpu().to(dtype=torch.float64) @ r64.T if "q_proj" in block_weights and block_weights["q_proj"].shape[1] == d_m else None
+    o_rot = r64 @ block_weights["o_proj"].detach().cpu().to(dtype=torch.float64) if "o_proj" in block_weights and block_weights["o_proj"].shape[0] == d_m else None
+    if q_rot is not None and o_rot is not None and q_rot.shape[0] == o_rot.shape[1]:
+        packed_r, packed_c = _select_and_pack_head_blocks(
+            [q_rot], [o_rot], src_heads=donor_n_heads, target_dim=target_q_dim, target_heads=target_nh
+        )
+        out["q_proj"] = packed_r[0]
+        out["o_proj"] = packed_c[0]
+    else:
+        if q_rot is not None:
+            packed_r, _ = _select_and_pack_head_blocks(
+                [q_rot], [], src_heads=donor_n_heads, target_dim=target_q_dim, target_heads=target_nh
+            )
+            out["q_proj"] = packed_r[0]
+        if o_rot is not None:
+            _, packed_c = _select_and_pack_head_blocks(
+                [], [o_rot], src_heads=donor_n_heads, target_dim=target_q_dim, target_heads=target_nh
+            )
+            out["o_proj"] = packed_c[0]
+
+    # 2. Coordinated K + V intact KV-head packing
+    kv_rows: list[torch.Tensor] = []
+    kv_names: list[str] = []
+    for k_name in ("k_proj", "v_proj"):
+        if k_name in block_weights and block_weights[k_name].shape[1] == d_m:
+            kv_rows.append(block_weights[k_name].detach().cpu().to(dtype=torch.float64) @ r64.T)
+            kv_names.append(k_name)
+    if kv_rows and len({m.shape[0] for m in kv_rows}) == 1:
+        packed_kv, _ = _select_and_pack_head_blocks(
+            kv_rows, [], src_heads=donor_n_kv_heads, target_dim=target_kv_dim, target_heads=target_nkv
+        )
+        for k_name, mat in zip(kv_names, packed_kv):
+            out[k_name] = mat
+    else:
+        for k_name, mat in zip(kv_names, kv_rows):
+            out[k_name] = _pack_rows_by_norm(mat, target_kv_dim)
+
+    # 3. Coordinated SwiGLU triplet (gate_proj, up_proj, down_proj) intact neuron packing
+    g_rot = block_weights["gate_proj"].detach().cpu().to(dtype=torch.float64) @ r64.T if "gate_proj" in block_weights and block_weights["gate_proj"].shape[1] == d_m else None
+    u_rot = block_weights["up_proj"].detach().cpu().to(dtype=torch.float64) @ r64.T if "up_proj" in block_weights and block_weights["up_proj"].shape[1] == d_m else None
+    d_rot = r64 @ block_weights["down_proj"].detach().cpu().to(dtype=torch.float64) if "down_proj" in block_weights and block_weights["down_proj"].shape[0] == d_m else None
+
+    ff_dims = [m.shape[0] for m in (g_rot, u_rot) if m is not None] + ([d_rot.shape[1]] if d_rot is not None else [])
+    if ff_dims and len(set(ff_dims)) == 1:
+        src_ff = ff_dims[0]
+        scores = torch.zeros(src_ff, dtype=torch.float64)
+        if g_rot is not None:
+            scores = scores + g_rot.pow(2).sum(dim=1)
+        if u_rot is not None:
+            scores = scores + u_rot.pow(2).sum(dim=1)
+        if d_rot is not None:
+            scores = scores + d_rot.pow(2).sum(dim=0)
+        k_ff = min(src_ff, target_ff)
+        keep_idx, _ = torch.sort(torch.topk(scores, k=k_ff, largest=True).indices)
+        for name, mat, is_col in (("gate_proj", g_rot, False), ("up_proj", u_rot, False), ("down_proj", d_rot, True)):
+            if mat is None:
+                continue
+            if is_col:
+                buf = torch.zeros((target_d, target_ff), dtype=torch.float64)
+                buf[:, :k_ff] = mat[:, keep_idx]
+            else:
+                buf = torch.zeros((target_ff, target_d), dtype=torch.float64)
+                buf[:k_ff, :] = mat[keep_idx, :]
+            out[name] = buf
+    else:
+        if g_rot is not None:
+            out["gate_proj"] = _pack_rows_by_norm(g_rot, target_ff)
+        if u_rot is not None:
+            out["up_proj"] = _pack_rows_by_norm(u_rot, target_ff)
+        if d_rot is not None:
+            out["down_proj"] = _pack_columns_by_norm(d_rot, target_ff)
+
+    return {k: v.to(dtype=save_dtype).contiguous() for k, v in out.items()}
+
+
+@torch.no_grad()
+def warm_start_model_from_banks(
+    model: torch.nn.Module,
+    donor_banks: Sequence[Mapping[str, torch.Tensor]],
+    target_modules: Sequence[str] = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"),
+    init_std: float = 0.02,
+) -> dict[str, Any]:
+    """Warm-start `model` linear weights by packing intact neuron/head slices side-by-side across donors."""
+    if not donor_banks:
+        return {"warm_started_modules": 0}
+    target_set = set(target_modules)
+    col_packed = {"o_proj", "down_proj"}
+    n_donors = len(donor_banks)
+    count = 0
+
+    for full_name, mod in model.named_modules():
+        if not isinstance(mod, torch.nn.Linear):
+            continue
+        leaf = full_name.split(".")[-1]
+        if leaf not in target_set:
+            continue
+        if not all(full_name in b for b in donor_banks):
+            continue
+
+        out_f, in_f = mod.weight.shape
+        assembled = torch.zeros((out_f, in_f), dtype=torch.float64, device=mod.weight.device)
+        if leaf in col_packed:
+            for m_idx in range(n_donors):
+                s = (m_idx * in_f) // n_donors
+                e = ((m_idx + 1) * in_f) // n_donors
+                if e > s:
+                    assembled[:, s:e] = donor_banks[m_idx][full_name][:, s:e].to(dtype=torch.float64, device=mod.weight.device)
+        else:
+            for m_idx in range(n_donors):
+                s = (m_idx * out_f) // n_donors
+                e = ((m_idx + 1) * out_f) // n_donors
+                if e > s:
+                    assembled[s:e, :] = donor_banks[m_idx][full_name][s:e, :].to(dtype=torch.float64, device=mod.weight.device)
+
+        cur_std = assembled.std().clamp_min(1e-12)
+        assembled = assembled * (float(init_std) / cur_std)
+        mod.weight.copy_(assembled.to(dtype=mod.weight.dtype))
+        count += 1
+
+    return {"warm_started_modules": count, "num_donors": n_donors, "init_std": float(init_std)}

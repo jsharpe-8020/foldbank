@@ -150,3 +150,23 @@ def build_15m_transformer(
     """Build the ~15.7M custom SwiGLU/RoPE Transformer."""
     cfg = TinyTransformerConfig(vocab_size=vocab_size, max_seq_len=max_seq_len)
     return TinyTransformerLM(cfg)
+
+
+def build_15m_v2_transformer(
+    vocab_size: int = 8192,
+    d_model: int = 384,
+    n_layers: int = 7,
+    n_heads: int = 6,
+    d_ff: int = 1056,
+    max_seq_len: int = 256,
+) -> TinyTransformerLM:
+    """Build the ~15.79M compact-vocab SwiGLU/RoPE Transformer (~80.1% parameters in hooked layers)."""
+    cfg = TinyTransformerConfig(
+        vocab_size=vocab_size,
+        d_model=d_model,
+        n_layers=n_layers,
+        n_heads=n_heads,
+        d_ff=d_ff,
+        max_seq_len=max_seq_len,
+    )
+    return TinyTransformerLM(cfg)

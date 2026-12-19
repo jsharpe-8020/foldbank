@@ -26,8 +26,8 @@ FORBIDDEN_TOKENS = (
     "uipath",
 )
 
-FORBIDDEN_LOCAL_PREFIXES = ("debrief/", "dist/", "donor_bank/", "checkpoints/")
-FORBIDDEN_LOCAL_EXACT = {"claude.md", "colab_launch_status.md"}
+FORBIDDEN_LOCAL_PREFIXES = ("debrief/", "dist/", "donor_bank/", "checkpoints/", "colab_v2_status")
+FORBIDDEN_LOCAL_EXACT = {"claude.md", "colab_launch_status.md", "colab_v2_status.md"}
 BINARY_WEIGHT_SUFFIXES = {".safetensors", ".bin", ".pt", ".pth"}
 SKIP_DIR_PARTS = {".git", ".venv", "__pycache__"}
 

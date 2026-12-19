@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
@@ -23,35 +24,81 @@ class FoldBankConfig:
     use_layer_rotations: bool = True
     householder_pairs: int = 8
     cayley_max_dim: int = 512
+    ortho_mode: str = "auto"
+    woodbury_rank: int = 8
 
 
 class OrthogonalMap(nn.Module):
     """Differentiable orthogonal transform `Q(theta)` initialized exactly to Identity.
 
-    - For `dim <= cayley_max_dim`: exact Cayley transform `(I - A)(I + A)^{-1}` with skew `A`.
-    - For `dim > cayley_max_dim`: product of `n_pairs` paired Householder reflections where
-      `(v_a, v_b)` are initialized identically so `(I - 2 u u^T)^2 = I` at step 0 while keeping
-      non-zero gradients wrt both factors.
+    - `ortho_mode="auto"`:
+      - For `dim <= cayley_max_dim`: exact Cayley transform `(I - A)(I + A)^{-1}` with skew `A`.
+      - For `dim > cayley_max_dim`: product of `n_pairs` paired Householder reflections where
+        `(v_a, v_b)` are initialized identically so `(I - 2 u u^T)^2 = I` at step 0 while keeping
+        non-zero gradients wrt both factors.
+    - `ortho_mode="woodbury"`: exact low-rank skew Cayley `(I + A)^{-1}(I - A)` with
+      `A = 0.5 * (U_a U_b^T - U_b U_a^T)` evaluated via a tiny `[2r, 2r]` Woodbury solve.
     """
 
-    def __init__(self, dim: int, cayley_max_dim: int = 512, householder_pairs: int = 8) -> None:
+    def __init__(
+        self,
+        dim: int,
+        cayley_max_dim: int = 512,
+        householder_pairs: int = 8,
+        ortho_mode: str = "auto",
+        woodbury_rank: int = 8,
+    ) -> None:
         super().__init__()
+        if ortho_mode not in ("auto", "cayley", "householder", "woodbury"):
+            raise ValueError(f"Unsupported ortho_mode {ortho_mode!r}")
         self.dim = int(dim)
-        self.mode = "cayley" if self.dim <= cayley_max_dim else "householder"
+        if ortho_mode == "auto":
+            self.mode = "cayley" if self.dim <= cayley_max_dim else "householder"
+        else:
+            self.mode = ortho_mode
+        self.rank = int(woodbury_rank)
+
         if self.mode == "cayley":
             self.skew_raw = nn.Parameter(torch.zeros((self.dim, self.dim), dtype=torch.float32))
+        elif self.mode == "woodbury":
+            init = F.normalize(torch.randn((self.dim, self.rank), dtype=torch.float32), dim=0) * 0.25
+            self.u_a = nn.Parameter(init.clone())
+            self.u_b = nn.Parameter(init.clone())
         else:
             init = torch.randn((householder_pairs, self.dim), dtype=torch.float32)
             init = F.normalize(init, dim=-1)
             self.v_a = nn.Parameter(init.clone())
             self.v_b = nn.Parameter(init.clone())
 
+    def _woodbury_apply_single(self, x: torch.Tensor) -> torch.Tensor:
+        solve_dt = torch.float32 if x.dtype in (torch.bfloat16, torch.float16) else x.dtype
+        r = self.rank
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            p = torch.cat([self.u_a, self.u_b], dim=-1).to(dtype=solve_dt, device=x.device)
+            x_s = x.to(dtype=solve_dt)
+            ptp = p.T @ p
+            j_ptp = torch.cat([0.5 * ptp[r:, :], -0.5 * ptp[:r, :]], dim=0)
+            eye = torch.eye(2 * r, dtype=solve_dt, device=x.device)
+            ptx = p.T @ x_s
+            j_ptx = torch.cat([0.5 * ptx[r:, :], -0.5 * ptx[:r, :]], dim=0)
+            w = torch.linalg.solve(eye + j_ptp, j_ptx)
+            out = x_s - 2.0 * (p @ w)
+        return out.to(dtype=x.dtype)
+
     def as_matrix(self, dtype: torch.dtype = torch.float32, device: torch.device | None = None) -> torch.Tensor:
         if self.mode == "cayley":
-            raw = self.skew_raw.to(dtype=dtype, device=device)
-            a = 0.5 * (raw - raw.T)
-            eye = torch.eye(self.dim, dtype=dtype, device=a.device)
-            return torch.linalg.solve(eye + a, eye - a)
+            solve_dt = torch.float32 if dtype in (torch.bfloat16, torch.float16) else dtype
+            target_dev = device or self.skew_raw.device
+            with torch.amp.autocast(device_type=target_dev.type, enabled=False):
+                raw = self.skew_raw.to(dtype=solve_dt, device=target_dev)
+                a = 0.5 * (raw - raw.T)
+                eye = torch.eye(self.dim, dtype=solve_dt, device=a.device)
+                mat = torch.linalg.solve(eye + a, eye - a)
+            return mat.to(dtype=dtype)
+
+        if self.mode == "woodbury":
+            eye = torch.eye(self.dim, dtype=dtype, device=device or self.u_a.device)
+            return self._woodbury_apply_single(eye)
 
         mat = torch.eye(self.dim, dtype=dtype, device=device or self.v_a.device)
         for j in range(self.v_a.shape[0]):
@@ -62,9 +109,12 @@ class OrthogonalMap(nn.Module):
         return mat
 
     def apply_left(self, x: torch.Tensor) -> torch.Tensor:
-        """Compute `Q @ x` for `[dim, cols]` without materializing `[dim, dim]` in Householder mode."""
+        """Compute `Q @ x` for `[dim, cols]` without materializing `[dim, dim]` in Householder/Woodbury mode."""
         if self.mode == "cayley":
             return self.as_matrix(dtype=x.dtype, device=x.device) @ x
+
+        if self.mode == "woodbury":
+            return self._woodbury_apply_single(x)
 
         out = x
         for j in range(self.v_a.shape[0]):
@@ -73,6 +123,25 @@ class OrthogonalMap(nn.Module):
                 u = u / torch.linalg.norm(u).clamp_min(1e-12)
                 out = out - 2.0 * torch.outer(u, u @ out)
         return out
+
+
+def _apply_woodbury_batch_sum(rotations: Sequence[OrthogonalMap], scaled: torch.Tensor) -> torch.Tensor:
+    """Apply per-donor Woodbury rotations across `[M, out, in]` in one batched solve and sum over `M`."""
+    solve_dt = torch.float32 if scaled.dtype in (torch.bfloat16, torch.float16) else scaled.dtype
+    r = rotations[0].rank
+    with torch.amp.autocast(device_type=scaled.device.type, enabled=False):
+        p = torch.stack([torch.cat([rot.u_a, rot.u_b], dim=-1) for rot in rotations], dim=0).to(
+            dtype=solve_dt, device=scaled.device
+        )
+        x_s = scaled.to(dtype=solve_dt)
+        ptp = torch.bmm(p.transpose(1, 2), p)
+        j_ptp = torch.cat([0.5 * ptp[:, r:, :], -0.5 * ptp[:, :r, :]], dim=1)
+        eye = torch.eye(2 * r, dtype=solve_dt, device=scaled.device).unsqueeze(0)
+        ptx = torch.bmm(p.transpose(1, 2), x_s)
+        j_ptx = torch.cat([0.5 * ptx[:, r:, :], -0.5 * ptx[:, :r, :]], dim=1)
+        w = torch.linalg.solve(eye + j_ptp, j_ptx)
+        out = x_s.sum(dim=0) - 2.0 * torch.einsum("mor,mri->oi", p, w)
+    return out.to(dtype=scaled.dtype)
 
 
 class FoldBankLinear(nn.Module):
@@ -95,6 +164,8 @@ class FoldBankLinear(nn.Module):
         lora_alpha: int = 32,
         householder_pairs: int = 8,
         cayley_max_dim: int = 512,
+        ortho_mode: str = "auto",
+        woodbury_rank: int = 8,
     ) -> None:
         super().__init__()
         if not donor_tensors:
@@ -155,6 +226,8 @@ class FoldBankLinear(nn.Module):
                 self.out_features,
                 cayley_max_dim=cayley_max_dim,
                 householder_pairs=householder_pairs,
+                ortho_mode=ortho_mode,
+                woodbury_rank=woodbury_rank,
             ).to(base_linear.weight.device)
         else:
             self.layer_rotation = None
@@ -191,22 +264,27 @@ class FoldBankLinear(nn.Module):
 
     def bank_delta_weight(self, dtype: torch.dtype = torch.float64) -> torch.Tensor:
         """Compute `g_i * Q_i @ sum_m U_m (sum_k alpha_{i,m,k} * s_out * D_{m,k} * s_in)`."""
-        total = torch.zeros(
-            (self.out_features, self.in_features), dtype=dtype, device=self.donor_bank.device
+        alpha_dt = self.alpha.to(dtype=dtype)
+        bank_dt = self.donor_bank if self.donor_bank.dtype == dtype else self.donor_bank.to(dtype=dtype)
+        mixed = torch.einsum("mk,mkoi->moi", alpha_dt, bank_dt)
+        scaled = (
+            self.s_out.to(dtype=dtype).unsqueeze(2)
+            * mixed
+            * self.s_in.to(dtype=dtype).unsqueeze(1)
         )
-        for m in range(self.num_donors):
-            a_m = self.alpha[m].to(dtype=dtype)  # [K]
-            # Fast-skip exact zero when not needing gradients (folding / eval); keep graph during training.
-            d_m = self.donor_bank[m].to(dtype=dtype)  # [K, out, in]
-            mixed = torch.einsum("k,koi->oi", a_m, d_m)
-            scaled = (
-                self.s_out[m].to(dtype=dtype).unsqueeze(1)
-                * mixed
-                * self.s_in[m].to(dtype=dtype).unsqueeze(0)
-            )
-            if self.donor_rotations is not None:
-                scaled = self.donor_rotations[m].apply_left(scaled)
-            total = total + scaled
+        if self.donor_rotations is not None:
+            if all(rot.mode == "woodbury" for rot in self.donor_rotations) and len(
+                {rot.rank for rot in self.donor_rotations}
+            ) == 1:
+                total = _apply_woodbury_batch_sum(self.donor_rotations, scaled)
+            else:
+                total = torch.zeros(
+                    (self.out_features, self.in_features), dtype=dtype, device=self.donor_bank.device
+                )
+                for m in range(self.num_donors):
+                    total = total + self.donor_rotations[m].apply_left(scaled[m])
+        else:
+            total = scaled.sum(dim=0)
 
         if self.layer_rotation is not None:
             total = self.layer_rotation.apply_left(total)
@@ -214,10 +292,16 @@ class FoldBankLinear(nn.Module):
 
     def effective_weight(self, dtype: torch.dtype = torch.float64) -> torch.Tensor:
         """Return complete linear weight matrix in `dtype`."""
-        w = self.base_linear.weight.to(dtype=dtype)
-        if self.lora_r > 0 and self.lora_A is not None and self.lora_B is not None:
-            w = w + self.lora_scale * (self.lora_B.to(dtype=dtype) @ self.lora_A.to(dtype=dtype))
-        return w + self.bank_delta_weight(dtype=dtype)
+        ctx = (
+            torch.amp.autocast(device_type=self.base_linear.weight.device.type, enabled=False)
+            if dtype == torch.float64
+            else contextlib.nullcontext()
+        )
+        with ctx:
+            w = self.base_linear.weight.to(dtype=dtype)
+            if self.lora_r > 0 and self.lora_A is not None and self.lora_B is not None:
+                w = w + self.lora_scale * (self.lora_B.to(dtype=dtype) @ self.lora_A.to(dtype=dtype))
+            return w + self.bank_delta_weight(dtype=dtype)
 
     def effective_bias(self, dtype: torch.dtype = torch.float64) -> torch.Tensor | None:
         if self.base_linear.bias is None:
@@ -230,6 +314,8 @@ class FoldBankLinear(nn.Module):
             return F.linear(x, self._cached_eval_weight.to(dtype=x.dtype), b_cast)
         if not self.training:
             compute_dtype = torch.float64
+        elif x.dtype in (torch.bfloat16, torch.float16):
+            compute_dtype = x.dtype
         else:
             compute_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
         w_eff = self.effective_weight(dtype=compute_dtype).to(dtype=x.dtype)
@@ -293,6 +379,8 @@ def attach_foldbank(
                         mod.out_features,
                         cayley_max_dim=config.cayley_max_dim,
                         householder_pairs=config.householder_pairs,
+                        ortho_mode=config.ortho_mode,
+                        woodbury_rank=config.woodbury_rank,
                     ).to(mod.weight.device)
                 rotations.append(shared_rotations[r_key])
 
@@ -306,6 +394,8 @@ def attach_foldbank(
             lora_alpha=config.lora_alpha,
             householder_pairs=config.householder_pairs,
             cayley_max_dim=config.cayley_max_dim,
+            ortho_mode=config.ortho_mode,
+            woodbury_rank=config.woodbury_rank,
         )
 
         parent_name, _, attr_name = full_name.rpartition(".")

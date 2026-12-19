@@ -22,17 +22,21 @@ from foldbank import (
     align_hidden_states_procrustes,
     attach_foldbank,
     build_15m_transformer,
+    build_15m_v2_transformer,
     build_foldbank_param_groups,
     donor_weight_shares,
+    extract_donor_block_weights,
     fold_model,
     load_donor_bank_safetensors,
     make_random_orthogonal_control,
     make_shuffled_projection_control,
+    project_donor_block_all7,
     project_donor_linear_weights,
     project_weight_matrix,
     save_donor_bank_safetensors,
     set_eval_weight_cache,
     verify_exact_fold,
+    warm_start_model_from_banks,
     word_ending_token_indices,
 )
 
@@ -392,6 +396,233 @@ class TestFoldBank(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("LEAK.yaml", proc.stderr)
             self.assertIn("dist/tracked.txt", proc.stderr)
+
+    def test_sink_newline_and_whitened_procrustes(self) -> None:
+        tok_fast = _DummyCharChunkTokenizer()
+        ids_plain, ends_plain = word_ending_token_indices("alpha beta", tok_fast, prepend_sink_newline=False)
+        ids_sink, ends_sink = word_ending_token_indices("alpha beta", tok_fast, prepend_sink_newline=True)
+        self.assertEqual([w for _, w, _ in ends_plain], ["alpha", "beta"])
+        self.assertEqual([w for _, w, _ in ends_sink], ["alpha", "beta"])
+        self.assertEqual(len(ids_sink), 6)  # "\nalpha beta" -> 11 chars -> 6 chunks of 2 chars
+        self.assertEqual(ends_sink[0][2], 2)  # "\na", "lp", "ha" -> index 2
+
+        torch.manual_seed(21)
+        t_words, d_a, d_m = 96, 16, 20
+        h_a = torch.randn((t_words, d_a), dtype=torch.float64)
+        q_rot, _ = torch.linalg.qr(torch.randn((d_m, d_a), dtype=torch.float64))
+        h_m = h_a @ q_rot.T
+        # Inject a massive outlier axis (simulating Qwen2.5 no-BOS position-0 attention sink)
+        sink_dir = torch.zeros(d_m, dtype=torch.float64)
+        sink_dir[-1] = 1.0
+        outlier = torch.randn((t_words, 1), dtype=torch.float64) * 50.0
+        h_m = h_m + outlier * sink_dir
+
+        r_w, diag_w = align_hidden_states_procrustes(h_a, h_m, whiten_alpha=1.0, whiten_gamma=1e-2)
+        self.assertEqual(tuple(r_w.shape), (d_a, d_m))
+        self.assertLess(diag_w["pr_donor"], 1.5)
+        self.assertGreater(diag_w["cka_after_whitened"], 0.80)
+        self.assertLess(diag_w["orthogonality_error"], 1e-10)
+
+    def test_extract_and_project_all7_fused_and_warmstart(self) -> None:
+        torch.manual_seed(33)
+        # Simulated fused layer (e.g. Phi-3.5-mini qkv_proj + gate_up_proj) with GQA
+        d_m, n_h_m, n_kv_m, d_ff_m = 32, 4, 2, 48
+        hd_m = d_m // n_h_m
+        fused_layer = nn.Module()
+        fused_layer.self_attn = nn.Module()
+        fused_layer.self_attn.qkv_proj = nn.Linear(d_m, n_h_m * hd_m + 2 * n_kv_m * hd_m, bias=False)
+        fused_layer.self_attn.o_proj = nn.Linear(n_h_m * hd_m, d_m, bias=False)
+        fused_layer.mlp = nn.Module()
+        fused_layer.mlp.gate_up_proj = nn.Linear(d_m, 2 * d_ff_m, bias=False)
+        fused_layer.mlp.down_proj = nn.Linear(d_ff_m, d_m, bias=False)
+        cfg_ns = type("Cfg", (), {"hidden_size": d_m, "num_attention_heads": n_h_m, "num_key_value_heads": n_kv_m})()
+
+        blk = extract_donor_block_weights(fused_layer, cfg_ns)
+        self.assertEqual(
+            set(blk.keys()),
+            {"q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"},
+        )
+        r_m = torch.linalg.qr(torch.randn((d_m, 24), dtype=torch.float64))[0].T  # [24, 32]
+        target_dims = {"d_model": 24, "q_out_dim": 24, "kv_out_dim": 12, "d_ff": 32, "n_heads": 4, "n_kv_heads": 2}
+        proj = project_donor_block_all7(blk, r_m, target_dims, donor_n_heads=n_h_m, donor_n_kv_heads=n_kv_m, save_dtype=torch.float32)
+        self.assertEqual(tuple(proj["q_proj"].shape), (24, 24))
+        self.assertEqual(tuple(proj["k_proj"].shape), (12, 24))
+        self.assertEqual(tuple(proj["o_proj"].shape), (24, 24))
+        self.assertEqual(tuple(proj["gate_proj"].shape), (32, 24))
+        self.assertEqual(tuple(proj["down_proj"].shape), (24, 32))
+
+        # Verify v2 15.79M parameter budget puts ~80.1% inside hooked Transformer layers
+        v2_full = build_15m_v2_transformer()
+        total_v2 = sum(p.numel() for p in v2_full.parameters())
+        self.assertGreater(total_v2, 15_500_000)
+        self.assertLess(total_v2, 16_000_000)
+        linear_v2 = sum(
+            m.weight.numel()
+            for n, m in v2_full.named_modules()
+            if isinstance(m, nn.Linear) and n.split(".")[-1] in {"q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"}
+        )
+        self.assertGreater(linear_v2 / total_v2, 0.79)
+
+        # Verify warm-start + attach_foldbank + bfloat16/fp32 training + exact float64 fold
+        small = build_15m_v2_transformer(vocab_size=128, d_model=24, n_layers=2, n_heads=4, d_ff=32, max_seq_len=32)
+        base_p = sum(p.numel() for p in small.parameters())
+        all7 = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+        banks = [
+            {
+                f"layers.{l}.{grp}.{p}": proj[p].clone()
+                for l in range(2)
+                for grp, p in (
+                    ("self_attn", "q_proj"),
+                    ("self_attn", "k_proj"),
+                    ("self_attn", "v_proj"),
+                    ("self_attn", "o_proj"),
+                    ("mlp", "gate_proj"),
+                    ("mlp", "up_proj"),
+                    ("mlp", "down_proj"),
+                )
+            }
+            for _ in range(2)
+        ]
+        # Match k/v shapes on tiny symmetric test model (n_kv = 4 -> 24)
+        for b in banks:
+            for l in range(2):
+                b[f"layers.{l}.self_attn.k_proj"] = torch.randn(24, 24)
+                b[f"layers.{l}.self_attn.v_proj"] = torch.randn(24, 24)
+        ws = warm_start_model_from_banks(small, banks, target_modules=all7, init_std=0.02)
+        self.assertEqual(ws["warm_started_modules"], 14)
+        attached = attach_foldbank(small, banks, FoldBankConfig(target_modules=all7))
+        self.assertEqual(len(attached), 14)
+        for m in small.modules():
+            if isinstance(m, FoldBankLinear):
+                with torch.no_grad():
+                    m.alpha.fill_(0.15)
+        unfolded = copy.deepcopy(small)
+        folded = fold_model(small, in_place=False)
+        sample_ids = torch.randint(0, 128, (2, 16))
+        rep = verify_exact_fold(unfolded, folded, {"input_ids": sample_ids}, base_param_count=base_p, atol=1e-5, bench_iters=2)
+        self.assertTrue(rep["exact_fold_pass"])
+        self.assertEqual(rep["extra_params_after_fold"], 0)
+
+    def test_bfloat16_cayley_and_householder_forward_backward(self) -> None:
+        torch.manual_seed(41)
+        # Layer 0: out=256 (<= cayley_max_dim=512 -> Cayley solve); Layer 1: out=600 (> 512 -> Householder)
+        model = nn.Sequential(
+            nn.Linear(256, 256, bias=False, dtype=torch.bfloat16),
+            nn.Linear(256, 600, bias=False, dtype=torch.bfloat16),
+        )
+        base_params = sum(p.numel() for p in model.parameters())
+        donors = [
+            {"0": torch.randn((256, 256), dtype=torch.bfloat16), "1": torch.randn((600, 256), dtype=torch.bfloat16)},
+            {"0": torch.randn((256, 256), dtype=torch.bfloat16), "1": torch.randn((600, 256), dtype=torch.bfloat16)},
+        ]
+        attach_foldbank(model, donors, FoldBankConfig(target_modules=("0", "1")))
+        x = torch.randn((4, 256), dtype=torch.bfloat16)
+        model.train()
+        out = model(x)
+        loss = out.float().pow(2).mean()
+        loss.backward()
+
+        for mod in model.modules():
+            if isinstance(mod, FoldBankLinear):
+                self.assertIsNotNone(mod.alpha.grad)
+                self.assertTrue(torch.isfinite(mod.alpha.grad).all())
+                if mod.layer_rotation is not None and mod.layer_rotation.mode == "cayley":
+                    self.assertIsNotNone(mod.layer_rotation.skew_raw.grad)
+                    self.assertTrue(torch.isfinite(mod.layer_rotation.skew_raw.grad).all())
+
+        unfolded = copy.deepcopy(model)
+        folded = fold_model(model, in_place=False)
+        rep = verify_exact_fold(unfolded, folded, x, base_param_count=base_params, atol=1e-2, bench_iters=2)
+        self.assertTrue(rep["exact_fold_pass"])
+        self.assertEqual(rep["extra_params_after_fold"], 0)
+
+    def test_woodbury_orthogonality_batched_bfloat16_and_exact_fold(self) -> None:
+        from foldbank.bank import _apply_woodbury_batch_sum
+
+        torch.manual_seed(53)
+        eye32 = torch.eye(32, dtype=torch.float64)
+        omap = OrthogonalMap(32, ortho_mode="woodbury", woodbury_rank=8)
+        q0 = omap.as_matrix(dtype=torch.float64)
+        self.assertLess((q0 - eye32).abs().max().item(), 1e-12)
+
+        with torch.no_grad():
+            omap.u_a.add_(torch.randn_like(omap.u_a) * 0.15)
+        q1 = omap.as_matrix(dtype=torch.float64)
+        self.assertLess((q1.T @ q1 - eye32).abs().max().item(), 1e-12)
+
+        rots = [OrthogonalMap(32, ortho_mode="woodbury", woodbury_rank=8) for _ in range(4)]
+        with torch.no_grad():
+            for r_m in rots:
+                r_m.u_a.add_(torch.randn_like(r_m.u_a) * 0.2)
+        scaled = torch.randn((4, 32, 16), dtype=torch.float64)
+        batched = _apply_woodbury_batch_sum(rots, scaled)
+        seq = sum((rots[m].apply_left(scaled[m]) for m in range(4)), torch.zeros((32, 16), dtype=torch.float64))
+        self.assertLess((batched - seq).abs().max().item(), 1e-12)
+
+        model = nn.Sequential(
+            nn.Linear(256, 256, bias=False, dtype=torch.bfloat16),
+            nn.Linear(256, 600, bias=False, dtype=torch.bfloat16),
+        )
+        base_params = sum(p.numel() for p in model.parameters())
+        donors = [
+            {"0": torch.randn((256, 256), dtype=torch.bfloat16), "1": torch.randn((600, 256), dtype=torch.bfloat16)},
+            {"0": torch.randn((256, 256), dtype=torch.bfloat16), "1": torch.randn((600, 256), dtype=torch.bfloat16)},
+        ]
+        attach_foldbank(model, donors, FoldBankConfig(target_modules=("0", "1"), ortho_mode="woodbury", woodbury_rank=8))
+        x = torch.randn((4, 256), dtype=torch.bfloat16)
+        model.train()
+        out = model(x)
+        loss = out.float().pow(2).mean()
+        loss.backward()
+
+        for mod in model.modules():
+            if isinstance(mod, FoldBankLinear):
+                self.assertIsNotNone(mod.alpha.grad)
+                self.assertTrue(torch.isfinite(mod.alpha.grad).all())
+                self.assertIsNotNone(mod.layer_rotation.u_a.grad)
+                self.assertIsNotNone(mod.layer_rotation.u_b.grad)
+                self.assertTrue(torch.isfinite(mod.layer_rotation.u_a.grad).all())
+                self.assertTrue(torch.isfinite(mod.layer_rotation.u_b.grad).all())
+
+        unfolded = copy.deepcopy(model)
+        folded = fold_model(model, in_place=False)
+        rep = verify_exact_fold(unfolded, folded, x, base_param_count=base_params, atol=1e-2, bench_iters=2)
+        self.assertTrue(rep["exact_fold_pass"])
+        self.assertEqual(rep["extra_params_after_fold"], 0)
+
+    def test_woodbury_autocast_solve_stays_float32(self) -> None:
+        from unittest.mock import patch
+
+        torch.manual_seed(61)
+        all7 = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+        model = build_15m_v2_transformer(vocab_size=128, d_model=24, n_layers=2, n_heads=4, d_ff=32, max_seq_len=32)
+        banks = [
+            {
+                n: torch.randn_like(mod.weight) * 0.02
+                for n, mod in model.named_modules()
+                if isinstance(mod, nn.Linear) and n.split(".")[-1] in all7
+            }
+            for _ in range(2)
+        ]
+        attach_foldbank(model, banks, FoldBankConfig(target_modules=all7, ortho_mode="woodbury", woodbury_rank=8))
+
+        orig_solve = torch.linalg.solve
+        seen_dtypes: list[tuple[torch.dtype, torch.dtype]] = []
+
+        def _spy_solve(a: torch.Tensor, b: torch.Tensor, *args, **kwargs):
+            seen_dtypes.append((a.dtype, b.dtype))
+            self.assertEqual(a.dtype, b.dtype)
+            self.assertEqual(a.dtype, torch.float32)
+            return orig_solve(a, b, *args, **kwargs)
+
+        x = torch.randint(0, 128, (2, 16))
+        model.train()
+        with patch("torch.linalg.solve", side_effect=_spy_solve):
+            with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+                out = model(x, labels=x)
+                out["loss"].backward()
+
+        self.assertGreater(len(seen_dtypes), 0)
 
 
 if __name__ == "__main__":
