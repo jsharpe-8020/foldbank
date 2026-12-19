@@ -16,7 +16,8 @@ TQDM_LINE_RE = re.compile(r"^\s*\d+%\|")
 
 def _find_latest_ipynb(track: str) -> Path:
     downloads = Path.home() / "Downloads"
-    pattern = f"*track_{track}_v2*.ipynb"
+    suffix = f"track_{track}" if "_v3" in track else f"track_{track}_v2"
+    pattern = f"*{suffix}*.ipynb"
     matches = sorted(downloads.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
     if not matches:
         raise FileNotFoundError(f"No matching {pattern!r} file found in {downloads}")
@@ -116,6 +117,62 @@ def extract_ipynb(
             fpath = results_dir / fname
             fpath.write_text(body + ("\n" if body and not body.endswith("\n") else ""), encoding="utf-8")
             written_files.append(str(fpath))
+    elif track == "a_v3":
+        raw_json = _extract_between(
+            full_text,
+            "=== TRACK_A_V3_RECEIPT_JSON_START ===",
+            "=== TRACK_A_V3_RECEIPT_JSON_END ===",
+        )
+        if raw_json is None:
+            raise ValueError(f"Missing Track A v3 receipt markers in {ipynb_path}; log written to {log_out}")
+        payload = json.loads(raw_json)
+        if payload.get("version") != "v3" or not payload.get("summaries"):
+            raise ValueError("Invalid Track A v3 receipt payload")
+        out_path = results_dir / "track_a_v3_receipts.json"
+        out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        written_files.append(str(out_path))
+    elif track == "b_v3":
+        raw_json = _extract_between(
+            full_text,
+            "=== TRACK_B_V3_RECEIPT_JSON_START ===",
+            "=== TRACK_B_V3_RECEIPT_JSON_END ===",
+        )
+        if raw_json is None:
+            raise ValueError(f"Missing Track B v3 receipt markers in {ipynb_path}; log written to {log_out}")
+        payload = json.loads(raw_json)
+        if payload.get("version") != "v3" or not payload.get("arms"):
+            raise ValueError("Invalid Track B v3 receipt payload")
+        out_path = results_dir / "track_b_v3_receipts.json"
+        out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        written_files.append(str(out_path))
+    elif track == "a_v3_1":
+        raw_json = _extract_between(
+            full_text,
+            "=== TRACK_A_V3_1_RECEIPT_JSON_START ===",
+            "=== TRACK_A_V3_1_RECEIPT_JSON_END ===",
+        )
+        if raw_json is None:
+            raise ValueError(f"Missing Track A v3.1 receipt markers in {ipynb_path}; log written to {log_out}")
+        payload = json.loads(raw_json)
+        if payload.get("version") != "v3.1" or not payload.get("summaries"):
+            raise ValueError("Invalid Track A v3.1 receipt payload")
+        out_path = results_dir / "track_a_v3_1_receipts.json"
+        out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        written_files.append(str(out_path))
+    elif track == "b_v3_1":
+        raw_json = _extract_between(
+            full_text,
+            "=== TRACK_B_V3_1_RECEIPT_JSON_START ===",
+            "=== TRACK_B_V3_1_RECEIPT_JSON_END ===",
+        )
+        if raw_json is None:
+            raise ValueError(f"Missing Track B v3.1 receipt markers in {ipynb_path}; log written to {log_out}")
+        payload = json.loads(raw_json)
+        if payload.get("version") != "v3.1" or not payload.get("arms"):
+            raise ValueError("Invalid Track B v3.1 receipt payload")
+        out_path = results_dir / "track_b_v3_1_receipts.json"
+        out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        written_files.append(str(out_path))
     else:
         raise ValueError(f"Unsupported track {track!r}")
 
@@ -129,14 +186,15 @@ def extract_ipynb(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--track", choices=("a", "b"), required=True)
+    ap.add_argument("--track", choices=("a", "b", "a_v3", "b_v3", "a_v3_1", "b_v3_1"), required=True)
     ap.add_argument("--ipynb", type=Path, default=None)
     ap.add_argument("--results-dir", type=Path, default=DEFAULT_RESULTS_DIR)
     ap.add_argument("--log-out", type=Path, default=None)
     args = ap.parse_args()
 
     ipynb_path = args.ipynb or _find_latest_ipynb(args.track)
-    log_out = args.log_out or (DEFAULT_DIST_DIR / f"track_{args.track}_v2_run_log.txt")
+    log_name = f"track_{args.track}_run_log.txt" if "_v3" in args.track else f"track_{args.track}_v2_run_log.txt"
+    log_out = args.log_out or (DEFAULT_DIST_DIR / log_name)
     summary = extract_ipynb(args.track, ipynb_path, args.results_dir, log_out)
     print(json.dumps(summary, indent=2))
     return 0

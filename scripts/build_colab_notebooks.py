@@ -212,11 +212,80 @@ def main() -> int:
     out_b_v2 = DIST_DIR / "track_b_v2_selfcontained.ipynb"
     out_a_v2.write_text(json.dumps(nb_a_v2, indent=2), encoding="utf-8")
     out_b_v2.write_text(json.dumps(nb_b_v2, indent=2), encoding="utf-8")
+
+    nb_a_v3 = _make_notebook(
+        title="FoldBank Track A v3 (Gauge-Free Functional Circuit Compiler)",
+        description="Runs Track A v3: MAXVAR-GCCA Lexical Rosetta ABI + Gauge-Free Attention-Pattern Compilation + RMSNorm-folded Oblique Ridge Cholesky across 4 distinct families (no single anchor), 1.0x native speed, 0 wrappers, M7 spectral floor & doc-mismatched placebo.",
+        bundle_b64=b64,
+        runner_cmd=[
+            "/content/foldbank/colab/run_track_a_v3.py",
+            "--work-dir",
+            "/content/foldbank_work",
+            "--no-mount",
+            "--no-unassign",
+        ],
+        out_zip="/content/track_a_v3_results.zip",
+    )
+    out_a_v3 = DIST_DIR / "track_a_v3_selfcontained.ipynb"
+    out_a_v3.write_text(json.dumps(nb_a_v3, indent=2), encoding="utf-8")
+
+    nb_b_v3 = _make_notebook(
+        title="FoldBank Track B v3 (AlphaEdit / Plato's Imprint Null-Space Clinical Compiler)",
+        description="Runs Track B v3: Pre-flight zero-shot MedMCQA donor headroom gate, multi-layer whitened-Procrustes trajectory alignment, sequential Woodbury null-space W_down imprinting with Medicare strict-JSON null-space lock (0 gradients, 0 extra params), and untouched cms_verifier scoring.",
+        bundle_b64=b64,
+        runner_cmd=[
+            "/content/foldbank/colab/run_track_b_v3.py",
+            "--work-dir",
+            "/content/foldbank_work",
+            "--no-mount",
+            "--no-unassign",
+        ],
+        out_zip="/content/track_b_v3_results.zip",
+    )
+    out_b_v3 = DIST_DIR / "track_b_v3_selfcontained.ipynb"
+    out_b_v3.write_text(json.dumps(nb_b_v3, indent=2), encoding="utf-8")
+
+    nb_a_v3_1 = _make_notebook(
+        title="FoldBank Track A v3.1 (Unfrozen Norm-Bounded Functional Circuit Compiler)",
+        description="Runs Track A v3.1: fixes requires_grad restoration bug after Q/K compile, adds Q/K weight-std bounds and SiLU/W_v conditioning, uses identical optimizer across all 6 arms (1.0x speed, 0 wrappers), 4 distinct donor families x 3 seeds.",
+        bundle_b64=b64,
+        runner_cmd=[
+            "/content/foldbank/colab/run_track_a_v3.py",
+            "--work-dir",
+            "/content/foldbank_work",
+            "--no-mount",
+            "--no-unassign",
+        ],
+        out_zip="/content/track_a_v3_1_results.zip",
+    )
+    out_a_v3_1 = DIST_DIR / "track_a_v3_1_selfcontained.ipynb"
+    out_a_v3_1.write_text(json.dumps(nb_a_v3_1, indent=2), encoding="utf-8")
+
+    nb_b_v3_1 = _make_notebook(
+        title="FoldBank Track B v3.1 (Cross-Family Null-Space Clinical Compiler + Held-Out Eval)",
+        description="Runs Track B v3.1: ungated positive-headroom cross-family donors (Phi-4, Mistral-Nemo-12B, OpenBioLLM-8B, Hermes-3-8B, Qwen2.5-7B ref), batched left-padded inference, 50/50 held-out edit split, targeted layers 12..23 with strict JSON null-space lock, and 2-family sequential fusion (0 gradients, 0 extra params).",
+        bundle_b64=b64,
+        runner_cmd=[
+            "/content/foldbank/colab/run_track_b_v3.py",
+            "--work-dir",
+            "/content/foldbank_work",
+            "--no-mount",
+            "--no-unassign",
+        ],
+        out_zip="/content/track_b_v3_1_results.zip",
+    )
+    out_b_v3_1 = DIST_DIR / "track_b_v3_1_selfcontained.ipynb"
+    out_b_v3_1.write_text(json.dumps(nb_b_v3_1, indent=2), encoding="utf-8")
+
     print(f"Built {BUNDLE_PATH} ({len(raw_zip)} bytes)")
     print(f"Built {out_a} ({out_a.stat().st_size} bytes)")
     print(f"Built {out_b} ({out_b.stat().st_size} bytes)")
     print(f"Built {out_a_v2} ({out_a_v2.stat().st_size} bytes)")
     print(f"Built {out_b_v2} ({out_b_v2.stat().st_size} bytes)")
+    print(f"Built {out_a_v3} ({out_a_v3.stat().st_size} bytes)")
+    print(f"Built {out_b_v3} ({out_b_v3.stat().st_size} bytes)")
+    print(f"Built {out_a_v3_1} ({out_a_v3_1.stat().st_size} bytes)")
+    print(f"Built {out_b_v3_1} ({out_b_v3_1.stat().st_size} bytes)")
     return 0
 
 

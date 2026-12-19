@@ -2,10 +2,10 @@
 """Track B v2 Runner: Qwen2.5-3B-Instruct (bf16) + Closed-Gap FoldBank on SHA-256-Locked CMS Medicare Rules.
 
 Upgrades over v1 (preserving v1 scripts and receipts untouched):
-  1. Alignment uses `prepend_sink_newline=True` + spectrally whitened Procrustes (`whiten_alpha=0.5`),
+  1. Alignment uses `prepend_sink_newline=True` + spectrally whitened Procrustes (`whiten_alpha=1.0`),
      fixing Qwen2.5's position-0 attention-sink rank collapse and logging PR + CKA diagnostics.
   2. Projects ALL 7 linear projections (`q/k/v/o/gate/up/down_proj`, including Phi-3.5 fused QKV/GateUp splitting)
-     with coordinated intact attention-head & SwiGLU neuron packing across layers 18..35 (126 hooked modules).
+     with coordinated intact attention-head & SwiGLU neuron packing across layers 24..35 (84 hooked modules).
   3. Uses VRAM-safe in-place exact fold verification (`0` extra params) without `copy.deepcopy` on 40GB A100.
 """
 
@@ -280,7 +280,7 @@ def prepare_track_b_v2_banks(
     bank_dir: Path,
     device: str,
 ) -> tuple[list[dict[str, torch.Tensor]], list[dict[str, Any]]]:
-    """Align (`\\n` sink + whitened SVD) and project all 7 projections onto Qwen2.5-3B layers 18..35."""
+    """Align (`\\n` sink + whitened SVD) and project all 7 projections onto Qwen2.5-3B layers 24..35."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     bank_dir.mkdir(parents=True, exist_ok=True)

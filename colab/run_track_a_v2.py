@@ -3,7 +3,7 @@
 
 Closes every methodological gap identified against v1:
   1. Compact 8,192 BPE vocab -> 80.1% of 15.79M parameters sit inside 7 Transformer layers (49 linear modules).
-  2. Word-ending alignment with `prepend_sink_newline=True` + spectrally whitened Procrustes (`whiten_alpha=0.5`).
+  2. Word-ending alignment with `prepend_sink_newline=True` + spectrally whitened Procrustes (`whiten_alpha=1.0`).
   3. All 7 projections (`q/k/v/o/gate/up/down_proj`) projected with coordinated intact head & SwiGLU packing.
   4. Tests both pure bank borrowing AND intact warm-start (`warm_start=True`), each paired with a Frobenius-matched
      random-orthogonal placebo control, reporting both test PPL and tokenizer-invariant bits-per-byte (`bpb`).
