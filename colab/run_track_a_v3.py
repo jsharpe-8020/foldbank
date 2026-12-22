@@ -766,8 +766,8 @@ def evaluate_ppl_and_bpb(
     batch_size: int = 32,
 ) -> tuple[float, float]:
     model.eval()
-    total_loss = 0.0
-    total_batches = 0
+    total_loss_sum = 0.0
+    total_toks = 0
     use_amp = str(device).startswith("cuda")
     for start in range(0, test_blocks.shape[0], batch_size):
         batch = test_blocks[start : start + batch_size].to(device)
@@ -776,9 +776,10 @@ def evaluate_ppl_and_bpb(
                 out = model(batch, labels=batch)
         else:
             out = model(batch, labels=batch)
-        total_loss += float(out["loss"].item())
-        total_batches += 1
-    mean_loss = total_loss / max(total_batches, 1)
+        n_tok = int(batch.shape[0]) * max(int(batch.shape[1]) - 1, 1)
+        total_loss_sum += float(out["loss"].item()) * n_tok
+        total_toks += n_tok
+    mean_loss = total_loss_sum / max(total_toks, 1)
     ppl = float(math.exp(min(mean_loss, 20.0)))
     target_tokens = int(test_blocks.shape[0]) * max(int(test_blocks.shape[1]) - 1, 1)
     bpb = (mean_loss * float(target_tokens)) / (float(max(test_utf8_bytes, 1)) * math.log(2.0))
@@ -940,6 +941,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-train-tokens", type=int, default=25_000_000)
     parser.add_argument("--qk-steps", type=int, default=120)
     parser.add_argument("--smoke-steps", type=int, default=None)
+    parser.add_argument("--compile-seed", type=int, default=42, help="Seed for donor compilation template (default: 42)")
+    parser.add_argument("--full-test-checkpoints", action="store_true", help="Evaluate step checkpoints on full test_blocks instead of 64/128-block subset")
+    parser.add_argument("--ablate-stages", action="store_true", help="Reserved flag to run single-donor and Stage-1/Stage-2 ablations")
+    parser.add_argument("--stop-at-step", type=int, default=None, help="Optional early stop step to measure wall-clock to parity")
     parser.add_argument("--dry-run-cpu", action="store_true")
     parser.add_argument("--no-mount", action="store_true")
     parser.add_argument("--no-unassign", action="store_true")
@@ -991,25 +996,27 @@ def main(argv: list[str] | None = None) -> int:
             for spec in TRACK_A_V3_DONORS
         ]
 
-        # Pre-compile template models once (seed 42), then clone per training seed
-        print("[track_a_v3] Compiling Stage 1+2+3 templates...", flush=True)
+        # Pre-compile template models once (compile_seed), then clone per training seed
+        t_compile_start = time.perf_counter()
+        print(f"[track_a_v3] Compiling Stage 1+2+3 templates (compile_seed={args.compile_seed})...", flush=True)
         real_full_mod, diag_full = compile_student_v3(
             TRACK_A_V3_DONORS, cache_dir, student_tok, vocab_strings, token_freqs, align_passages, attn_passages,
-            mode="real_full", seed=42, device=device, qk_steps=args.qk_steps,
+            mode="real_full", seed=args.compile_seed, device=device, qk_steps=args.qk_steps,
         )
         stage12_mod, diag_s12 = compile_student_v3(
             TRACK_A_V3_DONORS, cache_dir, student_tok, vocab_strings, token_freqs, align_passages, attn_passages,
-            mode="stage12_only", seed=42, device=device, qk_steps=args.qk_steps,
+            mode="stage12_only", seed=args.compile_seed, device=device, qk_steps=args.qk_steps,
         )
         placebo_mod, diag_pl = compile_student_v3(
             TRACK_A_V3_DONORS, cache_dir, student_tok, vocab_strings, token_freqs, align_passages, attn_passages,
-            mode="placebo_doc_shuffle", seed=42, device=device, qk_steps=args.qk_steps,
+            mode="placebo_doc_shuffle", seed=args.compile_seed, device=device, qk_steps=args.qk_steps,
         )
         no_smollm_specs = [d for d in TRACK_A_V3_DONORS if d["slug"] != "smollm2_360m"]
         no_smollm_mod, diag_nosm = compile_student_v3(
             no_smollm_specs, cache_dir, student_tok, vocab_strings, token_freqs, align_passages, attn_passages,
-            mode="real_full", seed=42, device=device, qk_steps=args.qk_steps,
+            mode="real_full", seed=args.compile_seed, device=device, qk_steps=args.qk_steps,
         )
+        compile_seconds = round(time.perf_counter() - t_compile_start, 2)
 
         # Print 5-minute early induction gate right after compile
         g_real = measure_induction_head_score(real_full_mod, VOCAB_SIZE, device=device, n_seqs=64, half_len=48)
@@ -1066,6 +1073,8 @@ def main(argv: list[str] | None = None) -> int:
             "status": "smoke_ok" if args.smoke_steps else "verified_gpu_run",
             "gpu_profile": gpu_prof,
             "wall_clock_seconds": round(wall_s, 2),
+            "compile_seconds": compile_seconds,
+            "compile_seed": int(args.compile_seed),
             "estimated_cus_billed": round((wall_s / 3600.0) * gpu_prof["estimated_cu_per_hr"], 4),
             "vocab_size": VOCAB_SIZE,
             "seq_len": SEQ_LEN,

@@ -678,6 +678,20 @@ def _eval_arm(
         return float(sum(vals) / max(len(vals), 1))
 
     preds = predict_cms_rows(base_model, base_tok, cms_gold_rows, device=device)
+    med_pred_path = results_dir / f"preds_medmcqa_{arm_name}_v4.jsonl"
+    med_rows = [
+        {
+            "idx": idx,
+            "correct": bool(corr[idx]),
+            "in_train_400": idx in set(splits["train_all_idx"]),
+            "in_edit_train": idx in set(et_idx),
+            "in_edit_unseen": idx in set(eu_idx),
+            "in_retain": idx in set(ret_idx),
+            "in_anchor": idx in set(anc_idx),
+        }
+        for idx in range(len(items))
+    ]
+    med_pred_path.write_text("\n".join(json.dumps(r) for r in med_rows) + "\n", encoding="utf-8")
     pred_path = results_dir / f"preds_{arm_name}_v4.jsonl"
     ver_path = results_dir / f"verifier_{arm_name}_v4.json"
     pred_path.write_text("\n".join(json.dumps(r) for r in preds) + "\n", encoding="utf-8")
@@ -703,6 +717,7 @@ def _eval_arm(
         "arm": arm_name,
         "extra_params": 0,
         "edit_seconds": round(edit_secs, 2),
+        "medmcqa_preds_file": med_pred_path.name,
         "medmcqa": {
             "overall_800": round(_acc(corr), 4),
             "unseen_400_acc": round(_acc(corr, unseen_all_idx), 4),

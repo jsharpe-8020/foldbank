@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -24,6 +25,17 @@ FORBIDDEN_TOKENS = (
     "kaiser",
     "buildops",
     "uipath",
+)
+# Match standalone 180000 without triggering on tqdm progress counters like "180000/1801350".
+_STANDALONE_180K = re.compile(r"(?<!\d)180000(?!\d|/)")
+REQUIRED_LOGS = (
+    "logs/track_a_v3_1_run_log.txt",
+    "logs/track_a_v3_run_log.txt",
+    "logs/track_a_v2_run_log.txt",
+    "logs/track_b_v4_run_log.txt",
+    "logs/track_b_v3_1_run_log.txt",
+    "logs/track_b_v3_run_log.txt",
+    "logs/track_b_v2_run_log.txt",
 )
 
 FORBIDDEN_LOCAL_PREFIXES = ("debrief/", "dist/", "donor_bank/", "checkpoints/", "colab_v2_status")
@@ -99,8 +111,35 @@ def main() -> int:
             continue
         content_low = raw.decode("utf-8", errors="ignore").lower()
         for tok in FORBIDDEN_TOKENS:
-            if tok in content_low:
+            if tok == "180000":
+                if _STANDALONE_180K.search(content_low):
+                    failures.append(f"Forbidden token {tok!r} found in {rel_posix}")
+            elif tok in content_low:
                 failures.append(f"Forbidden token {tok!r} found in {rel_posix}")
+
+    for log_rel in REQUIRED_LOGS:
+        if (REPO_ROOT / "logs").is_dir() and not (REPO_ROOT / log_rel).is_file():
+            failures.append(f"Missing required tracked log: {log_rel}")
+
+    if (REPO_ROOT / "scripts" / "build_claims.py").is_file():
+        chk_c = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "build_claims.py"), "--check"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if chk_c.returncode != 0:
+            failures.append(f"Claims drift check failed: {chk_c.stderr.strip() or chk_c.stdout.strip()}")
+
+    if (REPO_ROOT / "scripts" / "build_report.py").is_file() and (REPO_ROOT / "docs" / "index.html").is_file():
+        chk_r = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "build_report.py"), "--check"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if chk_r.returncode != 0:
+            failures.append(f"Report drift check failed: {chk_r.stderr.strip() or chk_r.stdout.strip()}")
 
     donors_md = (REPO_ROOT / "DONORS.md").read_text(encoding="utf-8")
     results_dir = REPO_ROOT / "results"

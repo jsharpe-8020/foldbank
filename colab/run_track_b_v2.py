@@ -731,7 +731,7 @@ def main(argv: list[str] | None = None) -> int:
             c32 = v_data["headline_cleaned_32_strict"]
             print(
                 f"[track_b_v2] Done {arm_name}: Cleaned-32 F1={c32['clause_only_composite_f1']:.1%} "
-                f"| JSON={c32.get('valid_json_rate', 0):.1%} | gen_tok_s={gen_tok_s} | hooked={hooked_cnt} "
+                f"| JSON={c32.get('json_validity_rate', 0):.1%} | gen_tok_s={gen_tok_s} | hooked={hooked_cnt} "
                 f"| fold_diff={fold_receipt['max_abs_diff']:.2e}",
                 flush=True,
             )

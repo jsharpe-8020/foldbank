@@ -1,0 +1,78 @@
+{
+  "repo": "foldbank",
+  "generated_from": [
+    "results/track_a_v3_1_receipts.json",
+    "results/track_b_v4_receipts.json"
+  ],
+  "run_logs": [
+    "logs/track_a_v3_1_run_log.txt",
+    "logs/track_a_v3_run_log.txt",
+    "logs/track_a_v2_run_log.txt",
+    "logs/track_b_v4_run_log.txt",
+    "logs/track_b_v3_1_run_log.txt",
+    "logs/track_b_v3_run_log.txt",
+    "logs/track_b_v2_run_log.txt"
+  ],
+  "claims": [
+    {
+      "id": "track_a_v31_stage12_ppl",
+      "label": "Stage 1+2 compiled final Test PPL (3 seeds)",
+      "value": "38.97 \u00b1 0.13 vs scratch 49.64 \u00b1 0.95 (3-family 44.59, full 47.46, spectral 57.79, doc-shuffle 61.63)",
+      "receipt_file": "results/track_a_v3_1_receipts.json",
+      "receipt_path": "summaries[*].mean_test_ppl",
+      "scope": "Small-scale 15.8M plain PyTorch model on WikiText-103 (8,192 BPE, 25M tokens)",
+      "limitation": "Only ~33% of params (embeddings + Q/K) are compiled; ~67% trains normally. Stage 3 compile hurt. Compile template fixed at seed 42, so \u00b10.13 is training variance only. No single-donor or Stage-1-only/Stage-2-only ablation. vLLM/Ollama export untested.",
+      "verified_date": "2026-12-21"
+    },
+    {
+      "id": "track_a_v31_steps_to_parity",
+      "label": "Training steps to reach scratch's final quality",
+      "value": "800/1,526 steps (1.91x fewer training steps; step-800 64-block subset mean PPL 43.96 vs scratch 61.53; compile/prep overhead ~752.7s)",
+      "receipt_file": "results/track_a_v3_1_receipts.json",
+      "receipt_path": "summaries[compiled_stage12_rosetta_attn].runs[*].steps_to_beat_scratch_final_ppl",
+      "scope": "64/128-block test checkpoint subset vs full-test final scratch PPL",
+      "limitation": "Total wall-clock per training run is 1.0x (66.5s vs 66.4s). Compile adds ~753s (~12.5 min) before training. Stop-at-step-800 run and full-test checkpoint eval are not yet run.",
+      "verified_date": "2026-12-21"
+    },
+    {
+      "id": "track_a_v31_induction_gate",
+      "label": "Induction head gain (early gate vs post-training)",
+      "value": "Early gate seed 42 (pre-train): real_full -0.0009 vs doc_shuffle +0.0106; post-train 3-seed mean: stage12 +3.951 vs scratch +1.643",
+      "receipt_file": "results/track_a_v3_1_receipts.json",
+      "receipt_path": "early_induction_gate / summaries[*].runs[*].final_induction",
+      "scope": "Seed-42 early gate; 3-seed mean post-training induction gain",
+      "limitation": "Early induction kill gate was slightly negative on seed 42 and was not enforced.",
+      "verified_date": "2026-12-21"
+    },
+    {
+      "id": "track_b_v4_lam2",
+      "label": "Track B v4 lam=2 factual edit (arm2_imprint_lam2_real)",
+      "value": "overall 57.50% (base 53.37%), in-sample edit_train 77.22% (n=79), reworded 29.11%, permuted 17.72%, unseen_400 50.75% (base 53.75%), CMS JSON 87.50% (base 90.62%), CMS F1 25.10% (base 26.06%)",
+      "receipt_file": "results/track_b_v4_receipts.json",
+      "receipt_path": "arms[arm2_imprint_lam2_real]",
+      "scope": "Phi-4 -> Qwen2.5-3B zero-gradient Woodbury edit, 22 layers, 0 extra params",
+      "limitation": "edit_train (79 items) is in-sample by construction (base 0/79 by selection). Unseen_400 did not improve vs base. CMS JSON and F1 are slightly below base. Per-item MedMCQA predictions were not saved in v4 (no McNemar test).",
+      "verified_date": "2026-12-21"
+    },
+    {
+      "id": "track_b_v4_lam5",
+      "label": "Track B v4 lam=5 factual edit (arm3_imprint_lam5_real)",
+      "value": "overall 56.63%, in-sample edit_train 78.48% (n=79), reworded 32.91%, permuted 13.92%, unseen_400 49.25%, retain 92.00%, anchor 81.33%, CMS JSON 84.38%, CMS F1 22.52%",
+      "receipt_file": "results/track_b_v4_receipts.json",
+      "receipt_path": "arms[arm3_imprint_lam5_real]",
+      "scope": "Phi-4 -> Qwen2.5-3B zero-gradient Woodbury edit, 22 layers, 0 extra params",
+      "limitation": "edit_train is in-sample. Do not blend lam=5 numbers with lam=2 overall/JSON. Unseen_400 and CMS JSON/F1 are below base.",
+      "verified_date": "2026-12-21"
+    },
+    {
+      "id": "track_b_v4_placebos",
+      "label": "Track B v4 shuffled placebos & domain compile",
+      "value": "arm1_imprint_lam2_placebo 25.87% (dW 4,798.28 vs arm2 15.23, ~315.1x larger); arm4_domain_oproj_placebo 24.50%; arm5 27.75%; arm6 28.50% (all 0% JSON)",
+      "receipt_file": "results/track_b_v4_receipts.json",
+      "receipt_path": "arms[arm1/arm4/arm5/arm6]",
+      "scope": "Shuffled-gap controls and N=8,000 word-end domain compile arms",
+      "limitation": "Placebo update norm is ~315x larger than real edit (destructive-edit control, not a norm-matched null).",
+      "verified_date": "2026-12-21"
+    }
+  ]
+}

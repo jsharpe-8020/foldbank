@@ -382,9 +382,15 @@ class TestFoldBank(unittest.TestCase):
             shutil.copy2(repo_root / "scripts" / "audit_public_repo.py", scratch / "scripts" / "audit_public_repo.py")
             shutil.copy2(repo_root / "DONORS.md", scratch / "DONORS.md")
             shutil.copy2(repo_root / ".gitignore", scratch / ".gitignore")
-            (scratch / "LEAK.yaml").write_text("tool: " + "ui" + "path\n", encoding="utf-8")
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("audit_public_repo_mod", repo_root / "scripts" / "audit_public_repo.py")
+            assert spec and spec.loader
+            audit_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(audit_mod)
+            tok_a, tok_b = audit_mod.FORBIDDEN_TOKENS[-1], audit_mod.FORBIDDEN_TOKENS[-3]
+            (scratch / "LEAK.yaml").write_text(f"tool: {tok_a}\n", encoding="utf-8")
             (scratch / "dist").mkdir()
-            (scratch / "dist" / "tracked.txt").write_text("kai" + "ser\n", encoding="utf-8")
+            (scratch / "dist" / "tracked.txt").write_text(f"{tok_b}\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(scratch), "add", "LEAK.yaml", "DONORS.md", ".gitignore"], check=True)
             subprocess.run(["git", "-C", str(scratch), "add", "-f", "dist/tracked.txt"], check=True)
             proc = subprocess.run(
@@ -623,6 +629,38 @@ class TestFoldBank(unittest.TestCase):
                 out["loss"].backward()
 
         self.assertGreater(len(seen_dtypes), 0)
+
+
+    def test_evaluate_ppl_token_weighted_across_batch_sizes(self) -> None:
+        from colab.run_track_a_v3 import build_15m_v2_transformer, evaluate_ppl_and_bpb
+
+        torch.manual_seed(7)
+        m = build_15m_v2_transformer(vocab_size=64, d_model=16, n_layers=1, n_heads=2, d_ff=32, max_seq_len=16)
+        blocks = torch.randint(0, 64, (5, 16))
+        ppl_b2, bpb_b2 = evaluate_ppl_and_bpb(m, blocks, 128, "cpu", batch_size=2)
+        ppl_b3, bpb_b3 = evaluate_ppl_and_bpb(m, blocks, 128, "cpu", batch_size=3)
+        ppl_b5, bpb_b5 = evaluate_ppl_and_bpb(m, blocks, 128, "cpu", batch_size=5)
+        self.assertAlmostEqual(ppl_b2, ppl_b5, places=4)
+        self.assertAlmostEqual(ppl_b3, ppl_b5, places=4)
+        self.assertAlmostEqual(bpb_b2, bpb_b5, places=5)
+        self.assertAlmostEqual(bpb_b3, bpb_b5, places=5)
+
+    def test_build_report_and_claims_are_dynamic_and_synced(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        rep = subprocess.run(
+            [sys.executable, str(repo_root / "scripts" / "build_report.py"), "--check"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(rep.returncode, 0, rep.stderr + rep.stdout)
+        clm = subprocess.run(
+            [sys.executable, str(repo_root / "scripts" / "build_claims.py"), "--check"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(clm.returncode, 0, clm.stderr + clm.stdout)
 
 
 if __name__ == "__main__":
