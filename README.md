@@ -45,7 +45,7 @@ Receipt: [`results/track_b_v4_1_receipts.json`](results/track_b_v4_1_receipts.js
 
 **Honest positioning:** Track B v4.1 proves **targeted in-sample fact injection with null-space JSON preservation**, **NOT unseen knowledge generalization**.
 
-| Arm | Overall (800) | McNemar `p` vs Base | `un400` | `edit_train` (79) | `hf` (39) / `hh` (40) | `edit_unseen` (71) | Retain (150) | Anchor (150) | CMS JSON | CMS F1 | Mean `dW` |
+| Arm | Overall (800) | McNemar `p` vs Base | `un400` | In-sample `edit_train` (79) | `hf` (39) / `hh` (40) | `edit_unseen` (71) | Retain (150) | Anchor (150) | CMS JSON | CMS F1 | Mean `dW` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `arm0_base` | 53.37% | — | 53.75% | 0.00% | 0.00% / 0.00% | 0.00% | 100.00% | 100.00% | 90.62% | 26.06% | 0.000 |
 | `arm0b_base_fixed_format` | 52.50% | `0.5621` | 53.50% | 11.39% | — | 16.90% | 89.33% | 90.00% | — | — | — |
