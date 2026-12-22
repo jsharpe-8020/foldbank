@@ -29,9 +29,11 @@ FORBIDDEN_TOKENS = (
 # Match standalone 180000 without triggering on tqdm progress counters like "180000/1801350".
 _STANDALONE_180K = re.compile(r"(?<!\d)180000(?!\d|/)")
 REQUIRED_LOGS = (
+    "logs/track_a_v3_2_run_log.txt",
     "logs/track_a_v3_1_run_log.txt",
     "logs/track_a_v3_run_log.txt",
     "logs/track_a_v2_run_log.txt",
+    "logs/track_b_v4_1_run_log.txt",
     "logs/track_b_v4_run_log.txt",
     "logs/track_b_v3_1_run_log.txt",
     "logs/track_b_v3_run_log.txt",

@@ -32,7 +32,9 @@ import argparse
 import gc
 import importlib.util
 import json
+import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -218,13 +220,15 @@ def evaluate_medmcqa_zero_shot(
     device: str,
     batch_size: int = 16,
     max_length: int = 384,
-) -> list[bool]:
+    return_preds: bool = False,
+) -> list[bool] | tuple[list[bool], list[int]]:
     model.eval()
     l_ids = _letter_token_ids(tokenizer)
     _ensure_pad_token(tokenizer)
     orig_side = getattr(tokenizer, "padding_side", "right")
     tokenizer.padding_side = "left"
     correct: list[bool] = []
+    pred_idxs: list[int] = []
     try:
         for start in range(0, len(items), batch_size):
             batch_items = items[start : start + batch_size]
@@ -244,10 +248,190 @@ def evaluate_medmcqa_zero_shot(
             ).logits[:, -1, l_ids].float()
             preds = torch.argmax(logits, dim=-1).tolist()
             for pred, row in zip(preds, batch_items):
+                pred_idxs.append(int(pred))
                 correct.append(int(pred) == int(row["label"]))
     finally:
         tokenizer.padding_side = orig_side
+    if return_preds:
+        return correct, pred_idxs
     return correct
+
+
+def compute_paired_stats(
+    arm_corr: Sequence[bool],
+    base_corr: Sequence[bool],
+    idxs: Sequence[int] | None = None,
+    n_boot: int = 10000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Compute exact two-sided McNemar p-value and paired bootstrap 95% CI on accuracy delta."""
+    use_idx = list(range(len(arm_corr))) if idxs is None else list(idxs)
+    n = len(use_idx)
+    if n == 0:
+        return {
+            "n": 0,
+            "base_acc": 0.0,
+            "arm_acc": 0.0,
+            "delta_pp": 0.0,
+            "ci95_low_pp": 0.0,
+            "ci95_high_pp": 0.0,
+            "b_arm_only": 0,
+            "c_base_only": 0,
+            "mcnemar_exact_p": 1.0,
+        }
+    a_vals = [1 if arm_corr[i] else 0 for i in use_idx]
+    b_vals = [1 if base_corr[i] else 0 for i in use_idx]
+    arm_acc = sum(a_vals) / float(n)
+    base_acc = sum(b_vals) / float(n)
+    disc_pos = sum(1 for a, b in zip(a_vals, b_vals) if a == 1 and b == 0)
+    disc_neg = sum(1 for a, b in zip(a_vals, b_vals) if a == 0 and b == 1)
+    n_disc = disc_pos + disc_neg
+    if n_disc == 0:
+        p_val = 1.0
+    else:
+        k = min(disc_pos, disc_neg)
+        # Log-space binomial probabilities avoid float overflow when n_disc is large
+        log_denom = n_disc * math.log(2.0)
+        tail = 0.0
+        for i in range(k + 1):
+            log_p = math.lgamma(n_disc + 1) - math.lgamma(i + 1) - math.lgamma(n_disc - i + 1) - log_denom
+            tail += math.exp(log_p)
+        p_val = min(1.0, 2.0 * tail)
+
+    # Exact paired bootstrap over the n items using deterministic torch RNG
+    diffs = torch.tensor([a - b for a, b in zip(a_vals, b_vals)], dtype=torch.float32)
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    boot_deltas = torch.empty(n_boot, dtype=torch.float32)
+    chunk = 1000
+    for s in range(0, n_boot, chunk):
+        m = min(chunk, n_boot - s)
+        ridx = torch.randint(0, n, (m, n), generator=gen)
+        boot_deltas[s : s + m] = diffs[ridx].mean(dim=1)
+    lo = float(torch.quantile(boot_deltas, 0.025).item())
+    hi = float(torch.quantile(boot_deltas, 0.975).item())
+
+    return {
+        "n": n,
+        "base_acc": round(base_acc, 4),
+        "arm_acc": round(arm_acc, 4),
+        "delta_pp": round((arm_acc - base_acc) * 100.0, 2),
+        "ci95_low_pp": round(lo * 100.0, 2),
+        "ci95_high_pp": round(hi * 100.0, 2),
+        "b_arm_only": disc_pos,
+        "c_base_only": disc_neg,
+        "mcnemar_exact_p": float(f"{p_val:.6g}"),
+    }
+
+
+def _format_medmcqa_fixed_chat(tokenizer: Any, row: Mapping[str, Any]) -> str:
+    sys_msg = "Answer the medical multiple-choice question with ONLY the single letter A, B, C, or D. Do not explain."
+    user_msg = (
+        f"Question: {row['question'].strip()}\n"
+        f"A) {row['opa'].strip()}\n"
+        f"B) {row['opb'].strip()}\n"
+        f"C) {row['opc'].strip()}\n"
+        f"D) {row['opd'].strip()}"
+    )
+    msgs = [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}]
+    return tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+
+
+@torch.no_grad()
+def evaluate_medmcqa_fixed_format(
+    model: Any,
+    tokenizer: Any,
+    items: Sequence[Mapping[str, Any]],
+    device: str,
+    batch_size: int = 16,
+    max_length: int = 384,
+    greedy_sample_n: int = 100,
+) -> tuple[list[bool], list[int], dict[str, Any]]:
+    """Evaluate untouched base model with strict chat-template single-letter prompt + greedy format audit."""
+    model.eval()
+    _ensure_pad_token(tokenizer)
+    orig_side = getattr(tokenizer, "padding_side", "right")
+    tokenizer.padding_side = "left"
+    # In chat-assistant position, tokens are usually bare "A"/"B"/"C"/"D" (no leading space)
+    l_ids: list[int] = []
+    for ch in LETTERS:
+        cand = tokenizer.encode(ch, add_special_tokens=False)
+        l_ids.append(int(cand[-1]))
+    prompts = [_format_medmcqa_fixed_chat(tokenizer, r) for r in items]
+    correct: list[bool] = []
+    pred_idxs: list[int] = []
+    greedy_strict = 0
+    greedy_parsed = 0
+    greedy_correct = 0
+    raw_samples: list[dict[str, Any]] = []
+    try:
+        for start in range(0, len(items), batch_size):
+            end = min(start + batch_size, len(items))
+            enc = tokenizer(
+                prompts[start:end],
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=max_length,
+                add_special_tokens=False,
+            )
+            logits = model(
+                input_ids=enc["input_ids"].to(device),
+                attention_mask=enc["attention_mask"].to(device),
+                use_cache=False,
+            ).logits[:, -1, l_ids].float()
+            preds = torch.argmax(logits, dim=-1).tolist()
+            for pred, row in zip(preds, items[start:end]):
+                pred_idxs.append(int(pred))
+                correct.append(int(pred) == int(row["label"]))
+
+        # Audit actual greedy text generation adherence on first greedy_sample_n items
+        n_g = min(greedy_sample_n, len(items))
+        for start in range(0, n_g, batch_size):
+            end = min(start + batch_size, n_g)
+            enc = tokenizer(
+                prompts[start:end],
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=max_length,
+                add_special_tokens=False,
+            ).to(device)
+            inp_len = enc.input_ids.shape[1]
+            out = model.generate(
+                input_ids=enc.input_ids,
+                attention_mask=enc.attention_mask,
+                max_new_tokens=8,
+                do_sample=False,
+                pad_token_id=tokenizer.pad_token_id,
+            )
+            for j in range(end - start):
+                txt = tokenizer.decode(out[j, inp_len:], skip_special_tokens=True).strip()
+                row = items[start + j]
+                gold = LETTERS[int(row["label"])]
+                is_strict = txt in LETTERS
+                m = re.match(r"^\s*([ABCD])(?:\b|[\).:])", txt)
+                parsed = m.group(1) if m else None
+                if is_strict:
+                    greedy_strict += 1
+                if parsed is not None:
+                    greedy_parsed += 1
+                    if parsed == gold:
+                        greedy_correct += 1
+                if len(raw_samples) < 5:
+                    raw_samples.append({"idx": start + j, "gold": gold, "generated": txt})
+    finally:
+        tokenizer.padding_side = orig_side
+
+    n_g = max(min(greedy_sample_n, len(items)), 1)
+    audit = {
+        "logit_overall_800": round(sum(correct) / max(len(correct), 1), 4),
+        "greedy_sample_n": min(greedy_sample_n, len(items)),
+        "greedy_strict_single_letter_rate": round(greedy_strict / n_g, 4),
+        "greedy_parseable_letter_rate": round(greedy_parsed / n_g, 4),
+        "greedy_accuracy_on_sample": round(greedy_correct / n_g, 4),
+        "raw_samples": raw_samples,
+    }
+    return correct, pred_idxs, audit
 
 
 def find_paired_word_end_positions(
@@ -581,6 +765,8 @@ def _apply_imprint_arm(
     shuffle_seed: int | None,
     device: str,
     batch_size: int = 16,
+    target_frob_by_layer: Mapping[int, float] | None = None,
+    capture_frob_by_layer: dict[int, float] | None = None,
 ) -> list[dict[str, Any]]:
     metrics: list[dict[str, Any]] = []
     for l_i in edit_layers:
@@ -593,7 +779,21 @@ def _apply_imprint_arm(
         dw = solve_woodbury_nullspace_delta(
             k_edit, r_gap, b_bg, lam=lam, scale_invariant_mu=True, eye_frac=eye_frac, shuffle_seed=shuffle_seed
         )
-        metrics.append({"layer": l_i, "kind": "down_proj", **compute_nullspace_metrics(dw, k_edit, r_gap, b_bg)})
+        raw_frob = float(torch.linalg.norm(dw).item())
+        scale_factor = 1.0
+        if target_frob_by_layer is not None and l_i in target_frob_by_layer:
+            scale_factor = float(target_frob_by_layer[l_i]) / max(raw_frob, 1e-12)
+            dw = dw * scale_factor
+        final_frob = float(torch.linalg.norm(dw).item())
+        if capture_frob_by_layer is not None:
+            capture_frob_by_layer[l_i] = final_frob
+        metrics.append({
+            "layer": l_i,
+            "kind": "down_proj",
+            "frob_before_scale": round(raw_frob, 5),
+            "norm_scale_factor": round(scale_factor, 6),
+            **compute_nullspace_metrics(dw, k_edit, r_gap, b_bg),
+        })
         with torch.no_grad():
             wp = base_model.model.layers[l_i].mlp.down_proj.weight
             wp.copy_((wp.detach().cpu().to(dtype=torch.float64) + dw).to(dtype=wp.dtype, device=device))
@@ -648,6 +848,43 @@ def _apply_domain_arm(
     return metrics
 
 
+def _write_medmcqa_preds(
+    path: Path,
+    items: Sequence[Mapping[str, Any]],
+    corr: Sequence[bool],
+    pred_idxs: Sequence[int] | None,
+    splits: Mapping[str, Any],
+) -> None:
+    tr_s = set(splits["train_all_idx"])
+    et_s = set(splits["edit_train_idx"])
+    eu_s = set(splits["edit_unseen_idx"])
+    ret_s = set(splits["retain_idx"])
+    anc_s = set(splits["anchor_idx"])
+    eth_fit_s = set(splits.get("edit_train_half_fit_idx", []))
+    eth_hold_s = set(splits.get("edit_train_half_holdout_idx", []))
+    rows = []
+    for idx in range(len(items)):
+        gold = LETTERS[int(items[idx]["label"])]
+        pred_l = LETTERS[int(pred_idxs[idx])] if pred_idxs is not None else None
+        rec: dict[str, Any] = {
+            "idx": idx,
+            "id": items[idx].get("id"),
+            "gold_letter": gold,
+            "pred_letter": pred_l,
+            "correct": bool(corr[idx]),
+            "in_train_400": idx in tr_s,
+            "in_edit_train": idx in et_s,
+            "in_edit_unseen": idx in eu_s,
+            "in_retain": idx in ret_s,
+            "in_anchor": idx in anc_s,
+        }
+        if eth_fit_s or eth_hold_s:
+            rec["in_edit_train_half_fit"] = idx in eth_fit_s
+            rec["in_edit_train_half_holdout"] = idx in eth_hold_s
+        rows.append(rec)
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+
 def _eval_arm(
     arm_name: str,
     base_model: Any,
@@ -662,8 +899,15 @@ def _eval_arm(
     edit_secs: float,
     layer_metrics: list[dict[str, Any]],
     batch_size: int = 16,
+    version_tag: str = "v4",
+    base_corr: Sequence[bool] | None = None,
+    precomputed_corr: tuple[list[bool], list[int]] | None = None,
+    extra_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    corr = evaluate_medmcqa_zero_shot(base_model, base_tok, items, device=device, batch_size=batch_size)
+    if precomputed_corr is not None:
+        corr, pred_idxs = precomputed_corr
+    else:
+        corr, pred_idxs = evaluate_medmcqa_zero_shot(base_model, base_tok, items, device=device, batch_size=batch_size, return_preds=True)
     corr_rw = evaluate_medmcqa_zero_shot(base_model, base_tok, reworded_edit_items, device=device, batch_size=batch_size)
     corr_pm = evaluate_medmcqa_zero_shot(base_model, base_tok, permuted_edit_items, device=device, batch_size=batch_size)
 
@@ -678,22 +922,10 @@ def _eval_arm(
         return float(sum(vals) / max(len(vals), 1))
 
     preds = predict_cms_rows(base_model, base_tok, cms_gold_rows, device=device)
-    med_pred_path = results_dir / f"preds_medmcqa_{arm_name}_v4.jsonl"
-    med_rows = [
-        {
-            "idx": idx,
-            "correct": bool(corr[idx]),
-            "in_train_400": idx in set(splits["train_all_idx"]),
-            "in_edit_train": idx in set(et_idx),
-            "in_edit_unseen": idx in set(eu_idx),
-            "in_retain": idx in set(ret_idx),
-            "in_anchor": idx in set(anc_idx),
-        }
-        for idx in range(len(items))
-    ]
-    med_pred_path.write_text("\n".join(json.dumps(r) for r in med_rows) + "\n", encoding="utf-8")
-    pred_path = results_dir / f"preds_{arm_name}_v4.jsonl"
-    ver_path = results_dir / f"verifier_{arm_name}_v4.json"
+    med_pred_path = results_dir / f"preds_medmcqa_{arm_name}_{version_tag}.jsonl"
+    _write_medmcqa_preds(med_pred_path, items, corr, pred_idxs, splits)
+    pred_path = results_dir / f"preds_{arm_name}_{version_tag}.jsonl"
+    ver_path = results_dir / f"verifier_{arm_name}_{version_tag}.json"
     pred_path.write_text("\n".join(json.dumps(r) for r in preds) + "\n", encoding="utf-8")
     subprocess.run(
         [
@@ -713,25 +945,49 @@ def _eval_arm(
         check=True,
     )
     c32 = json.loads(ver_path.read_text(encoding="utf-8"))["headline_cleaned_32_strict"]
-    res = {
+    med_dict: dict[str, Any] = {
+        "overall_800": round(_acc(corr), 4),
+        "unseen_400_acc": round(_acc(corr, unseen_all_idx), 4),
+        "edit_train_count": len(et_idx),
+        "edit_train_acc": round(_acc(corr, et_idx), 4),
+        "edit_paraphrase_reworded_acc": round(_acc(corr_rw), 4),
+        "edit_paraphrase_perm_opts_acc": round(_acc(corr_pm), 4),
+        "edit_unseen_count": len(eu_idx),
+        "edit_unseen_acc": round(_acc(corr, eu_idx), 4),
+        "retain_count": len(ret_idx),
+        "retain_acc": round(_acc(corr, ret_idx), 4),
+        "anchor_count": len(anc_idx),
+        "anchor_acc": round(_acc(corr, anc_idx), 4),
+    }
+    if "edit_train_half_fit_idx" in splits and "edit_train_half_holdout_idx" in splits:
+        hf_idx = splits["edit_train_half_fit_idx"]
+        hh_idx = splits["edit_train_half_holdout_idx"]
+        med_dict["edit_train_half_fit_count"] = len(hf_idx)
+        med_dict["edit_train_half_fit_acc"] = round(_acc(corr, hf_idx), 4)
+        med_dict["edit_train_half_holdout_count"] = len(hh_idx)
+        med_dict["edit_train_half_holdout_acc"] = round(_acc(corr, hh_idx), 4)
+
+    paired_vs_base: dict[str, Any] = {}
+    if base_corr is not None:
+        paired_vs_base = {
+            "overall_800": compute_paired_stats(corr, base_corr, None),
+            "unseen_400": compute_paired_stats(corr, base_corr, unseen_all_idx),
+            "edit_train": compute_paired_stats(corr, base_corr, et_idx),
+            "edit_unseen": compute_paired_stats(corr, base_corr, eu_idx),
+            "retain": compute_paired_stats(corr, base_corr, ret_idx),
+            "anchor": compute_paired_stats(corr, base_corr, anc_idx),
+        }
+        if "edit_train_half_fit_idx" in splits and "edit_train_half_holdout_idx" in splits:
+            paired_vs_base["edit_train_half_fit"] = compute_paired_stats(corr, base_corr, splits["edit_train_half_fit_idx"])
+            paired_vs_base["edit_train_half_holdout"] = compute_paired_stats(corr, base_corr, splits["edit_train_half_holdout_idx"])
+
+    res: dict[str, Any] = {
         "arm": arm_name,
         "extra_params": 0,
         "edit_seconds": round(edit_secs, 2),
         "medmcqa_preds_file": med_pred_path.name,
-        "medmcqa": {
-            "overall_800": round(_acc(corr), 4),
-            "unseen_400_acc": round(_acc(corr, unseen_all_idx), 4),
-            "edit_train_count": len(et_idx),
-            "edit_train_acc": round(_acc(corr, et_idx), 4),
-            "edit_paraphrase_reworded_acc": round(_acc(corr_rw), 4),
-            "edit_paraphrase_perm_opts_acc": round(_acc(corr_pm), 4),
-            "edit_unseen_count": len(eu_idx),
-            "edit_unseen_acc": round(_acc(corr, eu_idx), 4),
-            "retain_count": len(ret_idx),
-            "retain_acc": round(_acc(corr, ret_idx), 4),
-            "anchor_count": len(anc_idx),
-            "anchor_acc": round(_acc(corr, anc_idx), 4),
-        },
+        "medmcqa": med_dict,
+        "paired_vs_base": paired_vs_base,
         "cms_cleaned_32": c32,
         "layer_metrics_summary": {
             "mean_delta_w_frob": round(sum(m["delta_w_frob"] for m in layer_metrics) / max(len(layer_metrics), 1), 3)
@@ -744,9 +1000,11 @@ def _eval_arm(
         },
         "layer_metrics": layer_metrics,
     }
+    if extra_meta:
+        res.update(dict(extra_meta))
     m = res["medmcqa"]
     print(
-        f"[track_b_v4] {arm_name}: ov800={m['overall_800']:.1%} un400={m['unseen_400_acc']:.1%} "
+        f"[track_b_{version_tag}] {arm_name}: ov800={m['overall_800']:.1%} un400={m['unseen_400_acc']:.1%} "
         f"| tr={m['edit_train_acc']:.1%} rw={m['edit_paraphrase_reworded_acc']:.1%} pm={m['edit_paraphrase_perm_opts_acc']:.1%} "
         f"| un_ed={m['edit_unseen_acc']:.1%} | ret={m['retain_acc']:.1%} anc={m['anchor_acc']:.1%} "
         f"| JSON={float(c32.get('json_validity_rate', 0.0)):.1%} F1={float(c32.get('clause_only_composite_f1', 0.0)):.1%} "
@@ -778,11 +1036,27 @@ def _run_dry_run_cpu(output_path: Path) -> int:
 
     assert torch.isfinite(dw_w).all() and torch.isfinite(dw_o).all()
     assert int(torch.linalg.matrix_rank(dw_o).item()) <= 8
+
+    # Exercise norm-matched shuffled placebo + exact McNemar/bootstrap stats
+    dw_shuf = solve_woodbury_nullspace_delta(
+        k_edit, r_gap, b_bg, lam=2.0, scale_invariant_mu=True, eye_frac=0.05, shuffle_seed=12345
+    )
+    real_frob = float(torch.linalg.norm(dw_w).item())
+    shuf_frob = float(torch.linalg.norm(dw_shuf).item())
+    dw_shuf_matched = dw_shuf * (real_frob / max(shuf_frob, 1e-12))
+    matched_frob = float(torch.linalg.norm(dw_shuf_matched).item())
+    assert abs(matched_frob - real_frob) < 1e-6, f"Norm match failed: {matched_frob} != {real_frob}"
+
+    pstats = compute_paired_stats([True, True, False, True, True, False], [False, True, False, False, True, False], n_boot=500)
+    assert pstats["b_arm_only"] == 2 and pstats["c_base_only"] == 0 and 0.0 <= pstats["mcnemar_exact_p"] <= 1.0
+
     payload = {
-        "version": "v4",
+        "version": "v4.1",
         "status": "dry_run_cpu_ok",
         "alignment": tmap.diagnostics,
         "woodbury_metrics": compute_nullspace_metrics(dw_w, k_edit, r_gap, b_bg),
+        "norm_matched_check": {"real_frob": round(real_frob, 6), "raw_shuf_frob": round(shuf_frob, 6), "matched_shuf_frob": round(matched_frob, 6)},
+        "paired_stats_smoke": pstats,
         "domain_oproj_metrics": compute_nullspace_metrics(dw_o, k_dom, r_dom, b_bg_o),
     }
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -792,10 +1066,11 @@ def _run_dry_run_cpu(output_path: Path) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run Track B v4 (whitened-spectrum Plato's Imprint + overdetermined domain compile).")
+    parser = argparse.ArgumentParser(description="Run Track B v4 / v4.1 (whitened-spectrum Plato's Imprint + norm-matched placebo + stats).")
     parser.add_argument("--work-dir", type=Path, default=Path("/content/foldbank_work"))
     parser.add_argument("--max-medmcqa", type=int, default=800)
     parser.add_argument("--max-dom-tokens", type=int, default=8000)
+    parser.add_argument("--v4-1", action="store_true", help="Run v4.1 (fixed-format baseline, norm-matched placebo, half-edit holdout, McNemar/CI stats; skip domain arms)")
     parser.add_argument("--dry-run-cpu", action="store_true")
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--no-mount", action="store_true")
@@ -807,12 +1082,13 @@ def main(argv: list[str] | None = None) -> int:
 
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    vtag = "v4_1" if args.v4_1 else "v4"
     t0 = time.time()
     results_dir = args.work_dir / "results"
     results_dir.mkdir(parents=True, exist_ok=True)
     gpu_profile = colab_utils.detect_gpu_profile()
     device = "cuda" if gpu_profile.get("cuda_available") else "cpu"
-    print(f"[track_b_v4] Hardware: {gpu_profile}", flush=True)
+    print(f"[track_b_{vtag}] Hardware: {gpu_profile}", flush=True)
 
     cms_gold_rows = _load_cms_rows(VERIFIER_DIR / "gold_eval_36.jsonl")
     cms_train_rows = _load_cms_rows(VERIFIER_DIR / "train_teacher_120.jsonl")
@@ -826,17 +1102,27 @@ def main(argv: list[str] | None = None) -> int:
     train_texts = [items[i]["prompt"] for i in train_all_idx]
 
     # Step 1: Score base model and determine splits
-    print(f"[track_b_v4] Step 1: Evaluating base {BASE_MODEL_ID}...", flush=True)
+    print(f"[track_b_{vtag}] Step 1: Evaluating base {BASE_MODEL_ID}...", flush=True)
     base_mod = AutoModelForCausalLM.from_pretrained(
         BASE_MODEL_ID, revision=BASE_MODEL_REV, torch_dtype=torch.bfloat16, **_low_cpu_mem_kwargs()
     ).to(device)
-    base_corr = evaluate_medmcqa_zero_shot(base_mod, base_tok, items, device=device, batch_size=16)
+    base_corr, base_pred_idxs = evaluate_medmcqa_zero_shot(base_mod, base_tok, items, device=device, batch_size=16, return_preds=True)
     base_acc = sum(base_corr) / max(len(base_corr), 1)
-    print(f"[track_b_v4]   base overall_800={base_acc:.2%}", flush=True)
+    print(f"[track_b_{vtag}]   base overall_800={base_acc:.2%}", flush=True)
+
+    fixed_fmt_audit: dict[str, Any] | None = None
+    fixed_fmt_corr: tuple[list[bool], list[int]] | None = None
+    if args.v4_1:
+        print(f"[track_b_{vtag}]   Evaluating base fixed-format chat baseline + greedy audit (n=100)...", flush=True)
+        ff_corr, ff_preds, fixed_fmt_audit = evaluate_medmcqa_fixed_format(
+            base_mod, base_tok, items, device=device, batch_size=16, greedy_sample_n=100
+        )
+        fixed_fmt_corr = (ff_corr, ff_preds)
+        print(f"[track_b_{vtag}]   fixed_format: {fixed_fmt_audit}", flush=True)
 
     n_base_layers = int(base_mod.config.num_hidden_layers)  # 36
     edit_layers = list(range(round(0.20 * (n_base_layers - 1)), round(0.80 * (n_base_layers - 1)) + 1))  # 7..28
-    print(f"[track_b_v4]   edit_layers ({len(edit_layers)}): {edit_layers[0]}..{edit_layers[-1]}", flush=True)
+    print(f"[track_b_{vtag}]   edit_layers ({len(edit_layers)}): {edit_layers[0]}..{edit_layers[-1]}", flush=True)
 
     # Offload base temporarily so Phi-4 fits comfortably on A100-40GB
     del base_mod
@@ -845,31 +1131,40 @@ def main(argv: list[str] | None = None) -> int:
         torch.cuda.empty_cache()
 
     # Step 2: Load Phi-4, score headroom, build paired word-end tokens & capture donor states
-    print(f"[track_b_v4] Step 2: Loading cross-family donor {DONOR_SPEC['id']}...", flush=True)
+    print(f"[track_b_{vtag}] Step 2: Loading cross-family donor {DONOR_SPEC['id']}...", flush=True)
     d_tok = AutoTokenizer.from_pretrained(DONOR_SPEC["id"], revision=DONOR_SPEC["rev"])
     _ensure_pad_token(d_tok)
-    aligned_entries = find_paired_word_end_positions(
-        train_texts, base_tok, d_tok, max_length=256, max_pairs=args.max_dom_tokens
-    )
-    n_aligned_toks = sum(len(bp) for _, bp, _ in aligned_entries)
-    print(f"[track_b_v4]   aligned {n_aligned_toks} word-ending tokens across {len(aligned_entries)} train_400 prompts", flush=True)
+    aligned_entries: list[tuple[int, list[int], list[int]]] = []
+    n_aligned_toks = 0
+    if not args.v4_1:
+        aligned_entries = find_paired_word_end_positions(
+            train_texts, base_tok, d_tok, max_length=256, max_pairs=args.max_dom_tokens
+        )
+        n_aligned_toks = sum(len(bp) for _, bp, _ in aligned_entries)
+        print(f"[track_b_{vtag}]   aligned {n_aligned_toks} word-ending tokens across {len(aligned_entries)} train_400 prompts", flush=True)
 
     d_mod = AutoModelForCausalLM.from_pretrained(
         DONOR_SPEC["id"], revision=DONOR_SPEC["rev"], torch_dtype=torch.bfloat16, **_low_cpu_mem_kwargs()
     ).to(device)
-    donor_corr = evaluate_medmcqa_zero_shot(d_mod, d_tok, items, device=device, batch_size=int(DONOR_SPEC["batch_size"]))
+    donor_corr, donor_pred_idxs = evaluate_medmcqa_zero_shot(
+        d_mod, d_tok, items, device=device, batch_size=int(DONOR_SPEC["batch_size"]), return_preds=True
+    )
     donor_acc = sum(donor_corr) / max(len(donor_corr), 1)
 
     both_tr = [i for i in train_all_idx if base_corr[i] and donor_corr[i]]
     both_un = [i for i in unseen_all_idx if base_corr[i] and donor_corr[i]]
     edit_train_idx = [i for i in train_all_idx if (not base_corr[i]) and donor_corr[i]]
     edit_unseen_idx = [i for i in unseen_all_idx if (not base_corr[i]) and donor_corr[i]]
+    half_n = len(edit_train_idx) // 2
+    edit_train_half_fit_idx = edit_train_idx[:half_n]
+    edit_train_half_holdout_idx = edit_train_idx[half_n:]
     retain_idx = both_tr[:150]
     anchor_idx = both_un[:150]
     gen_bg_idx = both_tr[:150]
     print(
-        f"[track_b_v4]   Phi-4 overall_800={donor_acc:.2%} (+{(donor_acc-base_acc)*100:.2f} pp) | "
-        f"edit_train={len(edit_train_idx)} edit_unseen={len(edit_unseen_idx)} retain={len(retain_idx)} anchor={len(anchor_idx)}",
+        f"[track_b_{vtag}]   Phi-4 overall_800={donor_acc:.2%} (+{(donor_acc-base_acc)*100:.2f} pp) | "
+        f"edit_train={len(edit_train_idx)} (half={len(edit_train_half_fit_idx)}/{len(edit_train_half_holdout_idx)}) "
+        f"edit_unseen={len(edit_unseen_idx)} retain={len(retain_idx)} anchor={len(anchor_idx)}",
         flush=True,
     )
 
@@ -879,13 +1174,15 @@ def main(argv: list[str] | None = None) -> int:
 
     edit_prompts = [items[i]["prompt"] for i in edit_train_idx]
     fit_prompts = [items[i]["prompt"] for i in both_tr]
-    print(f"[track_b_v4]   Capturing Phi-4 factual states (fit={len(fit_prompts)}, edit={len(edit_prompts)})...", flush=True)
+    print(f"[track_b_{vtag}]   Capturing Phi-4 factual states (fit={len(fit_prompts)}, edit={len(edit_prompts)})...", flush=True)
     d_fit_hs = collect_last_token_layer_states(d_mod, d_tok, fit_prompts, donor_unique_ls, device, batch_size=int(DONOR_SPEC["batch_size"]))
     d_edit_hs = collect_last_token_layer_states(d_mod, d_tok, edit_prompts, donor_unique_ls, device, batch_size=int(DONOR_SPEC["batch_size"]))
-    print(f"[track_b_v4]   Capturing Phi-4 word-end states ({n_aligned_toks} tokens)...", flush=True)
-    d_dom_hs = collect_word_end_layer_states(
-        d_mod, d_tok, train_texts, aligned_entries, use_donor_pos=True, layer_indices=donor_unique_ls, device=device, batch_size=2
-    )
+    d_dom_hs: dict[int, torch.Tensor] = {}
+    if not args.v4_1:
+        print(f"[track_b_{vtag}]   Capturing Phi-4 word-end states ({n_aligned_toks} tokens)...", flush=True)
+        d_dom_hs = collect_word_end_layer_states(
+            d_mod, d_tok, train_texts, aligned_entries, use_donor_pos=True, layer_indices=donor_unique_ls, device=device, batch_size=2
+        )
 
     del d_mod, d_tok
     gc.collect()
@@ -894,16 +1191,18 @@ def main(argv: list[str] | None = None) -> int:
     _purge_hf_model_cache(DONOR_SPEC["id"])
 
     # Step 3: Reload base model, snapshot edit layers, fit two-sided whitened-spectrum Procrustes
-    print(f"[track_b_v4] Step 3: Reloading {BASE_MODEL_ID} & fitting two-sided whitened-spectrum Procrustes...", flush=True)
+    print(f"[track_b_{vtag}] Step 3: Reloading {BASE_MODEL_ID} & fitting two-sided whitened-spectrum Procrustes...", flush=True)
     base_mod = AutoModelForCausalLM.from_pretrained(
         BASE_MODEL_ID, revision=BASE_MODEL_REV, torch_dtype=torch.bfloat16, **_low_cpu_mem_kwargs()
     ).to(device)
     orig_snap = _snapshot_layers(base_mod, edit_layers)
 
     b_fit_hs = collect_last_token_layer_states(base_mod, base_tok, fit_prompts, edit_layers, device, batch_size=16)
-    b_dom_hs = collect_word_end_layer_states(
-        base_mod, base_tok, train_texts, aligned_entries, use_donor_pos=False, layer_indices=edit_layers, device=device, batch_size=8
-    )
+    b_dom_hs: dict[int, torch.Tensor] = {}
+    if not args.v4_1:
+        b_dom_hs = collect_word_end_layer_states(
+            base_mod, base_tok, train_texts, aligned_entries, use_donor_pos=False, layer_indices=edit_layers, device=device, batch_size=8
+        )
 
     donor_edit_targets: dict[int, torch.Tensor] = {}
     donor_dom_targets: dict[int, torch.Tensor] = {}
@@ -915,26 +1214,27 @@ def main(argv: list[str] | None = None) -> int:
         donor_edit_targets[l_b] = tf.project(d_edit_hs[l_d]).T.contiguous()
         fact_diags.append({"base_layer": l_b, "donor_layer": l_d, **tf.diagnostics})
 
-        td = fit_trajectory_procrustes(
-            b_dom_hs[l_b].to(device=device, dtype=torch.float32),
-            d_dom_hs[l_d].to(device=device, dtype=torch.float32),
-            whiten_alpha=0.5,
-            whiten_gamma=0.02,
-            match_spectrum=True,
-        )
-        donor_dom_targets[l_b] = td.project(d_dom_hs[l_d].to(device=device, dtype=torch.float32)).to(dtype=torch.float16).cpu()
-        dom_diags.append({"base_layer": l_b, "donor_layer": l_d, **td.diagnostics})
-        del td
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if not args.v4_1:
+            td = fit_trajectory_procrustes(
+                b_dom_hs[l_b].to(device=device, dtype=torch.float32),
+                d_dom_hs[l_d].to(device=device, dtype=torch.float32),
+                whiten_alpha=0.5,
+                whiten_gamma=0.02,
+                match_spectrum=True,
+            )
+            donor_dom_targets[l_b] = td.project(d_dom_hs[l_d].to(device=device, dtype=torch.float32)).to(dtype=torch.float16).cpu()
+            dom_diags.append({"base_layer": l_b, "donor_layer": l_d, **td.diagnostics})
+            del td
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     del d_fit_hs, d_edit_hs, d_dom_hs, b_fit_hs, b_dom_hs
     gc.collect()
     mean_fact_cka = sum(x["cka_whitened_aligned"] for x in fact_diags) / max(len(fact_diags), 1)
-    mean_dom_cka = sum(x["cka_whitened_aligned"] for x in dom_diags) / max(len(dom_diags), 1)
-    print(f"[track_b_v4]   Mean CKA_w: factual={mean_fact_cka:.3f} | domain_word_end={mean_dom_cka:.3f}", flush=True)
+    mean_dom_cka = sum(x["cka_whitened_aligned"] for x in dom_diags) / max(len(dom_diags), 1) if dom_diags else 0.0
+    print(f"[track_b_{vtag}]   Mean CKA_w: factual={mean_fact_cka:.3f} | domain_word_end={mean_dom_cka:.3f}", flush=True)
 
-    splits = {
+    splits: dict[str, Any] = {
         "train_all_idx": train_all_idx,
         "unseen_all_idx": unseen_all_idx,
         "edit_train_idx": edit_train_idx,
@@ -942,82 +1242,230 @@ def main(argv: list[str] | None = None) -> int:
         "retain_idx": retain_idx,
         "anchor_idx": anchor_idx,
     }
+    if args.v4_1:
+        splits["edit_train_half_fit_idx"] = edit_train_half_fit_idx
+        splits["edit_train_half_holdout_idx"] = edit_train_half_holdout_idx
+        _write_medmcqa_preds(results_dir / f"preds_medmcqa_phi4_donor_{vtag}.jsonl", items, donor_corr, donor_pred_idxs, splits)
+
     gen_bg_prompts = [items[i]["prompt"] for i in gen_bg_idx]
     reworded_edit_items = [{**items[i], "prompt": format_medmcqa_reworded(items[i])} for i in edit_train_idx]
     permuted_edit_items = [format_medmcqa_permuted(items[i]) for i in edit_train_idx]
 
-    # Step 4: Run all 7 zero-gradient arms
     arms_out: list[dict[str, Any]] = []
+    out_json = results_dir / f"track_b_{vtag}_receipts.json"
+
+    def _save_progress() -> None:
+        elapsed_now = round(time.time() - t0, 2)
+        est_cus_now = round((elapsed_now / 3600.0) * float(gpu_profile.get("estimated_cu_per_hr", 5.4)), 4)
+        partial = {
+            "version": "v4.1" if args.v4_1 else "v4",
+            "status": "in_progress",
+            "gpu_profile": gpu_profile,
+            "wall_clock_seconds": elapsed_now,
+            "estimated_cus_billed": est_cus_now,
+            "base_model": {"id": BASE_MODEL_ID, "rev": BASE_MODEL_REV, "overall_800": round(base_acc, 4)},
+            "donor": {**DONOR_SPEC, "overall_800": round(donor_acc, 4), "headroom_pp": round((donor_acc - base_acc) * 100.0, 2)},
+            "fixed_format_baseline_audit": fixed_fmt_audit,
+            "aligned_word_end_tokens": n_aligned_toks,
+            "edit_layers": edit_layers,
+            "split_counts": {k: len(v) for k, v in splits.items()},
+            "alignment_diags": {"factual": fact_diags, "domain_word_end": dom_diags},
+            "arms": arms_out,
+        }
+        out_json.write_text(json.dumps(partial, indent=2) + "\n", encoding="utf-8")
+
+    # Arm 0: Base
     t_a = time.time()
     arms_out.append(
-        _eval_arm("arm0_base", base_mod, base_tok, items, splits, reworded_edit_items, permuted_edit_items, cms_gold_rows, results_dir, device, time.time() - t_a, [])
+        _eval_arm(
+            "arm0_base", base_mod, base_tok, items, splits, reworded_edit_items, permuted_edit_items, cms_gold_rows,
+            results_dir, device, time.time() - t_a, [], version_tag=vtag, base_corr=base_corr, precomputed_corr=(base_corr, base_pred_idxs),
+        )
     )
+    _save_progress()
 
-    for arm_name, lam, shuf in [
-        ("arm1_imprint_lam2_placebo", 2.0, 12345),
-        ("arm2_imprint_lam2_real", 2.0, None),
-        ("arm3_imprint_lam5_real", 5.0, None),
-    ]:
+    if args.v4_1:
+        assert fixed_fmt_corr is not None and fixed_fmt_audit is not None
+        _write_medmcqa_preds(
+            results_dir / f"preds_medmcqa_arm0b_base_fixed_format_{vtag}.jsonl",
+            items, fixed_fmt_corr[0], fixed_fmt_corr[1], splits,
+        )
+        arms_out.append({
+            "arm": "arm0b_base_fixed_format",
+            "extra_params": 0,
+            "edit_seconds": 0.0,
+            "medmcqa_preds_file": f"preds_medmcqa_arm0b_base_fixed_format_{vtag}.jsonl",
+            "medmcqa": {
+                "overall_800": fixed_fmt_audit["logit_overall_800"],
+                "unseen_400_acc": round(sum(fixed_fmt_corr[0][i] for i in unseen_all_idx) / max(len(unseen_all_idx), 1), 4),
+                "edit_train_count": len(edit_train_idx),
+                "edit_train_acc": round(sum(fixed_fmt_corr[0][i] for i in edit_train_idx) / max(len(edit_train_idx), 1), 4),
+                "edit_unseen_count": len(edit_unseen_idx),
+                "edit_unseen_acc": round(sum(fixed_fmt_corr[0][i] for i in edit_unseen_idx) / max(len(edit_unseen_idx), 1), 4),
+                "retain_count": len(retain_idx),
+                "retain_acc": round(sum(fixed_fmt_corr[0][i] for i in retain_idx) / max(len(retain_idx), 1), 4),
+                "anchor_count": len(anchor_idx),
+                "anchor_acc": round(sum(fixed_fmt_corr[0][i] for i in anchor_idx) / max(len(anchor_idx), 1), 4),
+            },
+            "paired_vs_base": {
+                "overall_800": compute_paired_stats(fixed_fmt_corr[0], base_corr, None),
+                "unseen_400": compute_paired_stats(fixed_fmt_corr[0], base_corr, unseen_all_idx),
+                "edit_train": compute_paired_stats(fixed_fmt_corr[0], base_corr, edit_train_idx),
+                "edit_unseen": compute_paired_stats(fixed_fmt_corr[0], base_corr, edit_unseen_idx),
+            },
+            "fixed_format_audit": fixed_fmt_audit,
+        })
+        _save_progress()
+
+        # Run real lam=2 FIRST to capture exact per-layer Frobenius norm for norm-matched placebo
+        real_frob_lam2: dict[int, float] = {}
         _restore_layers(base_mod, orig_snap, device)
         t_a = time.time()
-        met = _apply_imprint_arm(
+        met_real2 = _apply_imprint_arm(
             base_mod, base_tok, edit_layers, donor_edit_targets, edit_prompts, gen_bg_prompts, json_bg_prompts,
-            beta=0.8, lam=lam, eye_frac=0.05, json_weight=2.0, shuffle_seed=shuf, device=device, batch_size=16,
+            beta=0.8, lam=2.0, eye_frac=0.05, json_weight=2.0, shuffle_seed=None, device=device, batch_size=16,
+            capture_frob_by_layer=real_frob_lam2,
         )
         arms_out.append(
-            _eval_arm(arm_name, base_mod, base_tok, items, splits, reworded_edit_items, permuted_edit_items, cms_gold_rows, results_dir, device, time.time() - t_a, met)
+            _eval_arm(
+                "arm2_imprint_lam2_real", base_mod, base_tok, items, splits, reworded_edit_items, permuted_edit_items, cms_gold_rows,
+                results_dir, device, time.time() - t_a, met_real2, version_tag=vtag, base_corr=base_corr,
+            )
         )
+        _save_progress()
 
-    for arm_name, shuf in [
-        ("arm4_domain_oproj_placebo", 54321),
-        ("arm5_domain_oproj_real", None),
-    ]:
+        # Unscaled shuffled placebo
         _restore_layers(base_mod, orig_snap, device)
         t_a = time.time()
-        met = _apply_domain_arm(
-            base_mod, base_tok, edit_layers, train_texts, aligned_entries, donor_dom_targets, json_bg_prompts,
-            target_kind="o_proj", beta=0.5, lam=5.0, eye_frac=0.05, rank=64, json_weight=2.0, shuffle_seed=shuf, device=device, batch_size=8,
+        met_pl = _apply_imprint_arm(
+            base_mod, base_tok, edit_layers, donor_edit_targets, edit_prompts, gen_bg_prompts, json_bg_prompts,
+            beta=0.8, lam=2.0, eye_frac=0.05, json_weight=2.0, shuffle_seed=12345, device=device, batch_size=16,
         )
         arms_out.append(
-            _eval_arm(arm_name, base_mod, base_tok, items, splits, reworded_edit_items, permuted_edit_items, cms_gold_rows, results_dir, device, time.time() - t_a, met)
+            _eval_arm(
+                "arm1_imprint_lam2_placebo", base_mod, base_tok, items, splits, reworded_edit_items, permuted_edit_items, cms_gold_rows,
+                results_dir, device, time.time() - t_a, met_pl, version_tag=vtag, base_corr=base_corr,
+            )
         )
+        _save_progress()
 
-    _restore_layers(base_mod, orig_snap, device)
-    t_a = time.time()
-    met_o = _apply_domain_arm(
-        base_mod, base_tok, edit_layers, train_texts, aligned_entries, donor_dom_targets, json_bg_prompts,
-        target_kind="o_proj", beta=0.4, lam=5.0, eye_frac=0.05, rank=64, json_weight=2.0, shuffle_seed=None, device=device, batch_size=8,
-    )
-    met_d = _apply_domain_arm(
-        base_mod, base_tok, edit_layers, train_texts, aligned_entries, donor_dom_targets, json_bg_prompts,
-        target_kind="down_proj", beta=0.3, lam=10.0, eye_frac=0.05, rank=64, json_weight=2.0, shuffle_seed=None, device=device, batch_size=8,
-    )
-    arms_out.append(
-        _eval_arm("arm6_domain_hybrid_real", base_mod, base_tok, items, splits, reworded_edit_items, permuted_edit_items, cms_gold_rows, results_dir, device, time.time() - t_a, met_o + met_d)
-    )
+        # Norm-matched shuffled placebo (exact per-layer ||dW||_F == arm2_imprint_lam2_real)
+        _restore_layers(base_mod, orig_snap, device)
+        t_a = time.time()
+        met_nm = _apply_imprint_arm(
+            base_mod, base_tok, edit_layers, donor_edit_targets, edit_prompts, gen_bg_prompts, json_bg_prompts,
+            beta=0.8, lam=2.0, eye_frac=0.05, json_weight=2.0, shuffle_seed=12345, device=device, batch_size=16,
+            target_frob_by_layer=real_frob_lam2,
+        )
+        max_frob_diff = max(
+            abs(float(m["delta_w_frob"]) - real_frob_lam2[int(m["layer"])]) for m in met_nm
+        )
+        arms_out.append(
+            _eval_arm(
+                "arm1b_imprint_lam2_norm_matched_placebo", base_mod, base_tok, items, splits, reworded_edit_items, permuted_edit_items, cms_gold_rows,
+                results_dir, device, time.time() - t_a, met_nm, version_tag=vtag, base_corr=base_corr,
+                extra_meta={"max_frob_diff_vs_arm2": round(max_frob_diff, 6)},
+            )
+        )
+        _save_progress()
+
+        # Real lam=5
+        _restore_layers(base_mod, orig_snap, device)
+        t_a = time.time()
+        met_real5 = _apply_imprint_arm(
+            base_mod, base_tok, edit_layers, donor_edit_targets, edit_prompts, gen_bg_prompts, json_bg_prompts,
+            beta=0.8, lam=5.0, eye_frac=0.05, json_weight=2.0, shuffle_seed=None, device=device, batch_size=16,
+        )
+        arms_out.append(
+            _eval_arm(
+                "arm3_imprint_lam5_real", base_mod, base_tok, items, splits, reworded_edit_items, permuted_edit_items, cms_gold_rows,
+                results_dir, device, time.time() - t_a, met_real5, version_tag=vtag, base_corr=base_corr,
+            )
+        )
+        _save_progress()
+
+        # 50/50 split check: edit only first half of edit_train_idx, eval never-edited second half + edit_unseen
+        half_prompts = [items[i]["prompt"] for i in edit_train_half_fit_idx]
+        half_targets = {l_i: donor_edit_targets[l_i][:, :half_n].contiguous() for l_i in edit_layers}
+        _restore_layers(base_mod, orig_snap, device)
+        t_a = time.time()
+        met_half = _apply_imprint_arm(
+            base_mod, base_tok, edit_layers, half_targets, half_prompts, gen_bg_prompts, json_bg_prompts,
+            beta=0.8, lam=2.0, eye_frac=0.05, json_weight=2.0, shuffle_seed=None, device=device, batch_size=16,
+        )
+        arms_out.append(
+            _eval_arm(
+                "arm2_half_edit_real", base_mod, base_tok, items, splits, reworded_edit_items, permuted_edit_items, cms_gold_rows,
+                results_dir, device, time.time() - t_a, met_half, version_tag=vtag, base_corr=base_corr,
+            )
+        )
+    else:
+        for arm_name, lam, shuf in [
+            ("arm1_imprint_lam2_placebo", 2.0, 12345),
+            ("arm2_imprint_lam2_real", 2.0, None),
+            ("arm3_imprint_lam5_real", 5.0, None),
+        ]:
+            _restore_layers(base_mod, orig_snap, device)
+            t_a = time.time()
+            met = _apply_imprint_arm(
+                base_mod, base_tok, edit_layers, donor_edit_targets, edit_prompts, gen_bg_prompts, json_bg_prompts,
+                beta=0.8, lam=lam, eye_frac=0.05, json_weight=2.0, shuffle_seed=shuf, device=device, batch_size=16,
+            )
+            arms_out.append(
+                _eval_arm(arm_name, base_mod, base_tok, items, splits, reworded_edit_items, permuted_edit_items, cms_gold_rows, results_dir, device, time.time() - t_a, met, version_tag=vtag, base_corr=base_corr)
+            )
+
+        for arm_name, shuf in [
+            ("arm4_domain_oproj_placebo", 54321),
+            ("arm5_domain_oproj_real", None),
+        ]:
+            _restore_layers(base_mod, orig_snap, device)
+            t_a = time.time()
+            met = _apply_domain_arm(
+                base_mod, base_tok, edit_layers, train_texts, aligned_entries, donor_dom_targets, json_bg_prompts,
+                target_kind="o_proj", beta=0.5, lam=5.0, eye_frac=0.05, rank=64, json_weight=2.0, shuffle_seed=shuf, device=device, batch_size=8,
+            )
+            arms_out.append(
+                _eval_arm(arm_name, base_mod, base_tok, items, splits, reworded_edit_items, permuted_edit_items, cms_gold_rows, results_dir, device, time.time() - t_a, met, version_tag=vtag, base_corr=base_corr)
+            )
+
+        _restore_layers(base_mod, orig_snap, device)
+        t_a = time.time()
+        met_o = _apply_domain_arm(
+            base_mod, base_tok, edit_layers, train_texts, aligned_entries, donor_dom_targets, json_bg_prompts,
+            target_kind="o_proj", beta=0.4, lam=5.0, eye_frac=0.05, rank=64, json_weight=2.0, shuffle_seed=None, device=device, batch_size=8,
+        )
+        met_d = _apply_domain_arm(
+            base_mod, base_tok, edit_layers, train_texts, aligned_entries, donor_dom_targets, json_bg_prompts,
+            target_kind="down_proj", beta=0.3, lam=10.0, eye_frac=0.05, rank=64, json_weight=2.0, shuffle_seed=None, device=device, batch_size=8,
+        )
+        arms_out.append(
+            _eval_arm("arm6_domain_hybrid_real", base_mod, base_tok, items, splits, reworded_edit_items, permuted_edit_items, cms_gold_rows, results_dir, device, time.time() - t_a, met_o + met_d, version_tag=vtag, base_corr=base_corr)
+        )
 
     elapsed = round(time.time() - t0, 2)
     est_cus = round((elapsed / 3600.0) * float(gpu_profile.get("estimated_cu_per_hr", 5.4)), 4)
     receipt = {
-        "version": "v4",
+        "version": "v4.1" if args.v4_1 else "v4",
         "status": "verified_gpu_run",
         "gpu_profile": gpu_profile,
         "wall_clock_seconds": elapsed,
         "estimated_cus_billed": est_cus,
         "base_model": {"id": BASE_MODEL_ID, "rev": BASE_MODEL_REV, "overall_800": round(base_acc, 4)},
         "donor": {**DONOR_SPEC, "overall_800": round(donor_acc, 4), "headroom_pp": round((donor_acc - base_acc) * 100.0, 2)},
+        "fixed_format_baseline_audit": fixed_fmt_audit,
         "aligned_word_end_tokens": n_aligned_toks,
         "edit_layers": edit_layers,
         "split_counts": {k: len(v) for k, v in splits.items()},
         "alignment_diags": {"factual": fact_diags, "domain_word_end": dom_diags},
         "arms": arms_out,
     }
-    out_json = results_dir / "track_b_v4_receipts.json"
     out_json.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-    print("=== TRACK_B_V4_RECEIPT_JSON_START ===", flush=True)
+    tag_upper = vtag.upper()
+    print(f"=== TRACK_B_{tag_upper}_RECEIPT_JSON_START ===", flush=True)
     print(json.dumps(receipt), flush=True)
-    print("=== TRACK_B_V4_RECEIPT_JSON_END ===", flush=True)
-    print(f"[track_b_v4] Done in {elapsed:.1f}s (est {est_cus:.4f} CUs).", flush=True)
+    print(f"=== TRACK_B_{tag_upper}_RECEIPT_JSON_END ===", flush=True)
+    print(f"[track_b_{vtag}] Done in {elapsed:.1f}s (est {est_cus:.4f} CUs).", flush=True)
     return 0
 
 

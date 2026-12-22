@@ -143,8 +143,8 @@ def prepare_wikitext_v3(
     max_train_tokens: int = 25_000_000,
     num_align_passages: int = 96,
     num_attn_passages: int = 24,
-) -> tuple[torch.Tensor, torch.Tensor, int, torch.Tensor, list[str], list[str], list[str]]:
-    """Train/load 8,192 BPE tokenizer matching v2, return splits, token freqs, vocab strings, and passages."""
+) -> tuple[torch.Tensor, torch.Tensor, int, torch.Tensor, int, torch.Tensor, list[str], list[str], list[str]]:
+    """Train/load 8,192 BPE tokenizer matching v2, return train/val/test splits, token freqs, vocab strings, and passages."""
     from datasets import load_dataset
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 
@@ -207,9 +207,10 @@ def prepare_wikitext_v3(
         return arr, max(decoded_bytes, 1), freqs
 
     train_blocks, _, train_freqs = _tokenize_split("train", max_train_tokens)
+    val_blocks, val_utf8_bytes, _ = _tokenize_split("validation", None)
     test_blocks, test_utf8_bytes, _ = _tokenize_split("test", None)
     freq_vec = torch.tensor([train_freqs.get(i, 0) for i in range(vocab_size)], dtype=torch.float32)
-    return train_blocks, test_blocks, test_utf8_bytes, freq_vec, vocab_strings, align_passages, attn_passages
+    return train_blocks, val_blocks, val_utf8_bytes, test_blocks, test_utf8_bytes, freq_vec, vocab_strings, align_passages, attn_passages
 
 
 @torch.no_grad()
@@ -484,7 +485,7 @@ def compile_student_v3(
     qk_steps: int = 120,
 ) -> tuple[nn.Module, dict[str, Any]]:
     """Compile a 100% vanilla TinyTransformerLM from cached donor artifacts (0 extra params, 0 wrappers)."""
-    assert mode in ("real_full", "stage12_only", "placebo_doc_shuffle")
+    assert mode in ("real_full", "stage1_only", "stage2_only", "stage12_only", "placebo_doc_shuffle")
     torch.manual_seed(seed)
     model = build_15m_v2_transformer(
         vocab_size=vocab_size, d_model=d_model, n_layers=n_layers, n_heads=n_heads, d_ff=d_ff, max_seq_len=seq_len
@@ -501,21 +502,32 @@ def compile_student_v3(
     donor_final_mats = [torch.stack([d[k] for k in shared_keys], dim=0).float() for d in final_dicts]
     g_frame, proj_list, gcca_diag = solve_maxvar_gcca(donor_final_mats, target_dim=d_model, whiten_gamma=0.05)
 
-    # Stage 1: MAXVAR-GCCA Lexical Rosetta tied tok_emb/lm_head
-    donor_v_states = []
-    donor_v_valid = []
-    for s in donor_specs:
-        vp = torch.load(cache_dir / s["slug"] / "vocab_emb.pt", map_location="cpu", weights_only=True)
-        donor_v_states.append(vp["states"].float())
-        donor_v_valid.append(vp["valid"])
-    rosetta_emb = compile_lexical_rosetta_embeddings(
-        vocab_strings, donor_v_states, proj_list, target_std=0.02, valid_masks=donor_v_valid
-    )
-    if mode == "placebo_doc_shuffle":
-        rosetta_emb = make_freq_binned_embedding_placebo(rosetta_emb, token_freqs, n_bins=32, seed=seed + 900)
-    with torch.no_grad():
-        model.tok_emb.weight.copy_(rosetta_emb.to(device))
-        model.lm_head.weight = model.tok_emb.weight
+    # Stage 1: MAXVAR-GCCA Lexical Rosetta tied tok_emb/lm_head (skipped for stage2_only)
+    if mode != "stage2_only":
+        donor_v_states = []
+        donor_v_valid = []
+        for s in donor_specs:
+            vp = torch.load(cache_dir / s["slug"] / "vocab_emb.pt", map_location="cpu", weights_only=True)
+            donor_v_states.append(vp["states"].float())
+            donor_v_valid.append(vp["valid"])
+        rosetta_emb = compile_lexical_rosetta_embeddings(
+            vocab_strings, donor_v_states, proj_list, target_std=0.02, valid_masks=donor_v_valid
+        )
+        if mode == "placebo_doc_shuffle":
+            rosetta_emb = make_freq_binned_embedding_placebo(rosetta_emb, token_freqs, n_bins=32, seed=seed + 900)
+        with torch.no_grad():
+            model.tok_emb.weight.copy_(rosetta_emb.to(device))
+            model.lm_head.weight = model.tok_emb.weight
+
+    if mode == "stage1_only":
+        return model, {
+            "mode": mode,
+            "donors": [s["slug"] for s in donor_specs],
+            "shared_words_gcca": len(shared_keys),
+            "common_attn_passages": 0,
+            "gcca": gcca_diag,
+            "layers": [],
+        }
 
     # Build aligned attention passage grids (intersect words across ALL donors + student!)
     attn_caches = [torch.load(cache_dir / s["slug"] / "attn_maps.pt", map_location="cpu", weights_only=True) for s in donor_specs]
@@ -799,6 +811,11 @@ def train_vanilla_student(
     embed_warmup_scale: float = 1.0,
     embed_warmup_steps: int = 150,
     scratch_ref_ppl: float | None = None,
+    val_blocks: torch.Tensor | None = None,
+    val_utf8_bytes: int | None = None,
+    full_val_checkpoints: bool = False,
+    eval_test_at_step800: bool = False,
+    compile_overhead_seconds: float = 0.0,
 ) -> dict[str, Any]:
     torch.manual_seed(seed)
     for p in model.parameters():
@@ -806,8 +823,13 @@ def train_vanilla_student(
     base_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     assert trainable_params == base_params, f"Frozen parameters detected: {trainable_params} != {base_params}"
+    eval_blk = val_blocks if val_blocks is not None else test_blocks
+    eval_bytes = val_utf8_bytes if val_utf8_bytes is not None else test_utf8_bytes
+    ckpt_blk = eval_blk if full_val_checkpoints else eval_blk[: min(64, len(eval_blk))]
+    cross_blk = eval_blk if full_val_checkpoints else eval_blk[: min(128, len(eval_blk))]
+
     step0_ind = measure_induction_head_score(model, vocab_size=model.config.vocab_size, device=device, n_seqs=32, half_len=32)
-    step0_ppl, _ = evaluate_ppl_and_bpb(model, test_blocks[: min(64, len(test_blocks))], test_utf8_bytes, device=device, batch_size=batch_size)
+    step0_val_ppl, _ = evaluate_ppl_and_bpb(model, ckpt_blk, eval_bytes, device=device, batch_size=batch_size)
 
     # Separate tied embedding param when embed_warmup_scale < 1.0
     emb_id = id(model.tok_emb.weight)
@@ -851,12 +873,9 @@ def train_vanilla_student(
     model.train()
     step = 0
     last_loss = 0.0
-    milestone_ppls: dict[str, float | None] = {
-        "step100_test_ppl": None,
-        "step200_test_ppl": None,
-        "step400_test_ppl": None,
-        "step800_test_ppl": None,
-    }
+    ckpt_steps = (200, 400, 600, 800, 1000, 1200) if full_val_checkpoints else (100, 200, 400, 800)
+    milestone_ppls: dict[str, float | None] = {f"step{st}_val_ppl": None for st in ckpt_steps}
+    step800_full_test_ppl: float | None = None
     steps_to_beat_scratch = None
     use_amp = str(device).startswith("cuda")
 
@@ -876,17 +895,23 @@ def train_vanilla_student(
         scheduler.step()
         last_loss = float(loss.item())
         step += 1
-        if step in (100, 200, 400, 800):
-            mp, _ = evaluate_ppl_and_bpb(model, test_blocks[: min(64, len(test_blocks))], test_utf8_bytes, device=device, batch_size=batch_size)
-            milestone_ppls[f"step{step}_test_ppl"] = round(mp, 4)
+        if step in ckpt_steps:
+            mp, _ = evaluate_ppl_and_bpb(model, ckpt_blk, eval_bytes, device=device, batch_size=batch_size)
+            milestone_ppls[f"step{step}_val_ppl"] = round(mp, 4)
+            if scratch_ref_ppl is not None and steps_to_beat_scratch is None and full_val_checkpoints and mp < scratch_ref_ppl:
+                steps_to_beat_scratch = step
+            if step == 800 and eval_test_at_step800:
+                tp800, _ = evaluate_ppl_and_bpb(model, test_blocks, test_utf8_bytes, device=device, batch_size=batch_size)
+                step800_full_test_ppl = round(tp800, 4)
             model.train()
-        if scratch_ref_ppl is not None and steps_to_beat_scratch is None and step % 200 == 0:
-            chk_ppl, _ = evaluate_ppl_and_bpb(model, test_blocks[: min(128, len(test_blocks))], test_utf8_bytes, device=device, batch_size=batch_size)
+        if (not full_val_checkpoints) and scratch_ref_ppl is not None and steps_to_beat_scratch is None and step % 200 == 0:
+            chk_ppl, _ = evaluate_ppl_and_bpb(model, cross_blk, eval_bytes, device=device, batch_size=batch_size)
             if chk_ppl < scratch_ref_ppl:
                 steps_to_beat_scratch = step
             model.train()
 
     train_s = time.perf_counter() - t0
+    final_val_ppl, final_val_bpb = evaluate_ppl_and_bpb(model, eval_blk, eval_bytes, device=device, batch_size=batch_size)
     final_ppl, final_bpb = evaluate_ppl_and_bpb(model, test_blocks, test_utf8_bytes, device=device, batch_size=batch_size)
     final_ind = measure_induction_head_score(model, vocab_size=model.config.vocab_size, device=device, n_seqs=32, half_len=32)
 
@@ -904,30 +929,40 @@ def train_vanilla_student(
         "embed_warmup_scale": float(embed_warmup_scale),
         "steps_completed": step,
         "train_seconds": round(train_s, 2),
+        "compile_overhead_seconds": round(float(compile_overhead_seconds), 2),
+        "end_to_end_seconds": round(train_s + float(compile_overhead_seconds), 2),
         "final_train_loss": round(last_loss, 4),
         "step0_induction": step0_ind,
         "final_induction": final_ind,
-        "step0_test_ppl": round(step0_ppl, 4),
+        "step0_val_ppl": round(step0_val_ppl, 4),
+        "full_val_checkpoints": bool(full_val_checkpoints),
+        "step800_full_test_ppl": step800_full_test_ppl,
         **milestone_ppls,
+        "val_perplexity": round(final_val_ppl, 4),
+        "val_bpb": round(final_val_bpb, 5),
         "test_perplexity": round(final_ppl, 4),
         "test_bpb": round(final_bpb, 5),
-        "steps_to_beat_scratch_final_ppl": steps_to_beat_scratch,
+        "steps_to_beat_scratch_val_ppl": steps_to_beat_scratch,
     }
 
 
 def _aggregate(runs: list[dict[str, Any]]) -> dict[str, Any]:
     ppls = [r["test_perplexity"] for r in runs]
     bpbs = [r["test_bpb"] for r in runs]
+    vppls = [r["val_perplexity"] for r in runs]
     s0_ind = [r["step0_induction"]["induction_gain"] for r in runs]
     return {
         "arm": runs[0]["arm"],
         "seeds": [r["seed"] for r in runs],
+        "mean_val_ppl": round(statistics.mean(vppls), 4),
+        "std_val_ppl": round(statistics.stdev(vppls) if len(vppls) > 1 else 0.0, 4),
         "mean_test_ppl": round(statistics.mean(ppls), 4),
         "std_test_ppl": round(statistics.stdev(ppls) if len(ppls) > 1 else 0.0, 4),
         "mean_test_bpb": round(statistics.mean(bpbs), 5),
         "std_test_bpb": round(statistics.stdev(bpbs) if len(bpbs) > 1 else 0.0, 5),
         "mean_step0_induction_gain": round(statistics.mean(s0_ind), 4),
         "mean_train_seconds": round(statistics.mean(r["train_seconds"] for r in runs), 2),
+        "mean_end_to_end_seconds": round(statistics.mean(r["end_to_end_seconds"] for r in runs), 2),
         "runs": runs,
     }
 
@@ -986,69 +1021,172 @@ def main(argv: list[str] | None = None) -> int:
 
         cache_dir = args.work_dir / "cache_v3"
         tok_path = cache_dir / "wikitext_bpe_8192.json"
-        train_blocks, test_blocks, test_utf8_bytes, token_freqs, vocab_strings, align_passages, attn_passages = (
+        train_blocks, val_blocks, val_utf8_bytes, test_blocks, test_utf8_bytes, token_freqs, vocab_strings, align_passages, attn_passages = (
             prepare_wikitext_v3(tok_cache_path=tok_path, max_train_tokens=args.max_train_tokens)
         )
         student_tok = Tokenizer.from_file(str(tok_path))
 
+        t_cache = time.perf_counter()
         donor_metas = [
             _extract_donor_cache_v3(spec, align_passages, attn_passages, vocab_strings, cache_dir, device)
             for spec in TRACK_A_V3_DONORS
         ]
+        donor_cache_seconds = round(time.perf_counter() - t_cache, 2)
 
-        # Pre-compile template models once (compile_seed), then clone per training seed
+        def _timed_compile(tag: str, specs: Sequence[dict[str, str]], mode: str, cseed: int):
+            tc0 = time.perf_counter()
+            mod, dg = compile_student_v3(
+                specs, cache_dir, student_tok, vocab_strings, token_freqs, align_passages, attn_passages,
+                mode=mode, seed=cseed, device=device, qk_steps=args.qk_steps,
+            )
+            return mod, dg, round(time.perf_counter() - tc0, 2)
+
         t_compile_start = time.perf_counter()
-        print(f"[track_a_v3] Compiling Stage 1+2+3 templates (compile_seed={args.compile_seed})...", flush=True)
-        real_full_mod, diag_full = compile_student_v3(
-            TRACK_A_V3_DONORS, cache_dir, student_tok, vocab_strings, token_freqs, align_passages, attn_passages,
-            mode="real_full", seed=args.compile_seed, device=device, qk_steps=args.qk_steps,
-        )
-        stage12_mod, diag_s12 = compile_student_v3(
-            TRACK_A_V3_DONORS, cache_dir, student_tok, vocab_strings, token_freqs, align_passages, attn_passages,
-            mode="stage12_only", seed=args.compile_seed, device=device, qk_steps=args.qk_steps,
-        )
-        placebo_mod, diag_pl = compile_student_v3(
-            TRACK_A_V3_DONORS, cache_dir, student_tok, vocab_strings, token_freqs, align_passages, attn_passages,
-            mode="placebo_doc_shuffle", seed=args.compile_seed, device=device, qk_steps=args.qk_steps,
-        )
+        compile_secs_by_tpl: dict[str, float] = {}
+        compile_diags: dict[str, Any] = {}
         no_smollm_specs = [d for d in TRACK_A_V3_DONORS if d["slug"] != "smollm2_360m"]
-        no_smollm_mod, diag_nosm = compile_student_v3(
-            no_smollm_specs, cache_dir, student_tok, vocab_strings, token_freqs, align_passages, attn_passages,
-            mode="real_full", seed=args.compile_seed, device=device, qk_steps=args.qk_steps,
-        )
+        single_donor_specs = [d for d in TRACK_A_V3_DONORS if d["slug"] == "qwen25_05b"]
+
+        if args.ablate_stages:
+            version_tag = "v3.2"
+            out_path = args.out or (args.work_dir / "results" / "track_a_v3_2_receipts.json")
+            print(f"[track_a_v3.2] Compiling ablation templates (compile_seed={args.compile_seed} + seed=43)...", flush=True)
+            s12_mod, diag_s12, c_s12 = _timed_compile("stage12_rosetta_attn", TRACK_A_V3_DONORS, "stage12_only", args.compile_seed)
+            s1_mod, diag_s1, c_s1 = _timed_compile("stage1_only", TRACK_A_V3_DONORS, "stage1_only", args.compile_seed)
+            s2_mod, diag_s2, c_s2 = _timed_compile("stage2_only", TRACK_A_V3_DONORS, "stage2_only", args.compile_seed)
+            placebo_mod, diag_pl, c_pl = _timed_compile("placebo_doc_shuffle", TRACK_A_V3_DONORS, "placebo_doc_shuffle", args.compile_seed)
+            s12_nosm_mod, diag_s12_nosm, c_s12_nosm = _timed_compile("stage12_no_smollm", no_smollm_specs, "stage12_only", args.compile_seed)
+            s12_single_mod, diag_s12_single, c_s12_single = _timed_compile("stage12_single_donor_qwen25", single_donor_specs, "stage12_only", args.compile_seed)
+            s12_seed43_mod, diag_s12_43, c_s12_43 = _timed_compile("stage12_compile_seed43", TRACK_A_V3_DONORS, "stage12_only", 43)
+            compile_secs_by_tpl = {
+                "stage12_rosetta_attn": c_s12,
+                "stage1_only": c_s1,
+                "stage2_only": c_s2,
+                "placebo_doc_shuffle": c_pl,
+                "stage12_no_smollm": c_s12_nosm,
+                "stage12_single_donor_qwen25": c_s12_single,
+                "stage12_compile_seed43": c_s12_43,
+            }
+            compile_diags = {
+                "stage12_rosetta_attn": diag_s12,
+                "stage1_only": diag_s1,
+                "stage2_only": diag_s2,
+                "placebo_doc_shuffle": diag_pl,
+                "stage12_no_smollm": diag_s12_nosm,
+                "stage12_single_donor_qwen25": diag_s12_single,
+                "stage12_compile_seed43": diag_s12_43,
+            }
+            real_gate_mod = s12_mod
+        else:
+            version_tag = "v3.1"
+            out_path = args.out or (args.work_dir / "results" / "track_a_v3_1_receipts.json")
+            print(f"[track_a_v3] Compiling Stage 1+2+3 templates (compile_seed={args.compile_seed})...", flush=True)
+            real_full_mod, diag_full, c_full = _timed_compile("real_full", TRACK_A_V3_DONORS, "real_full", args.compile_seed)
+            s12_mod, diag_s12, c_s12 = _timed_compile("stage12_only", TRACK_A_V3_DONORS, "stage12_only", args.compile_seed)
+            placebo_mod, diag_pl, c_pl = _timed_compile("placebo_doc_shuffle", TRACK_A_V3_DONORS, "placebo_doc_shuffle", args.compile_seed)
+            no_smollm_mod, diag_nosm, c_nosm = _timed_compile("real_no_smollm", no_smollm_specs, "real_full", args.compile_seed)
+            compile_secs_by_tpl = {
+                "real_full": c_full,
+                "stage12_only": c_s12,
+                "placebo_doc_shuffle": c_pl,
+                "real_no_smollm": c_nosm,
+            }
+            compile_diags = {
+                "real_full": diag_full,
+                "stage12_only": diag_s12,
+                "placebo_doc_shuffle": diag_pl,
+                "real_no_smollm": diag_nosm,
+            }
+            real_gate_mod = real_full_mod
+
         compile_seconds = round(time.perf_counter() - t_compile_start, 2)
 
-        # Print 5-minute early induction gate right after compile
-        g_real = measure_induction_head_score(real_full_mod, VOCAB_SIZE, device=device, n_seqs=64, half_len=48)
+        # Print diagnostic induction score right after compile (explicitly not an enforced kill gate)
+        g_real = measure_induction_head_score(real_gate_mod, VOCAB_SIZE, device=device, n_seqs=64, half_len=48)
         g_pl = measure_induction_head_score(placebo_mod, VOCAB_SIZE, device=device, n_seqs=64, half_len=48)
         print(
-            f"[track_a_v3] EARLY GATE — Step-0 Induction Gain: real={g_real['induction_gain']:.4f} "
+            f"[track_a_{version_tag}] INDUCTION DIAGNOSTIC (not enforced): real={g_real['induction_gain']:.4f} "
             f"vs doc_shuffle_placebo={g_pl['induction_gain']:.4f}",
             flush=True,
         )
 
-        # Run scratch first so we can measure steps_to_beat_scratch_final_ppl on compiled arms
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         summaries: list[dict[str, Any]] = []
+
+        def _flush_receipt(status: str) -> dict[str, Any]:
+            wall_s = time.perf_counter() - t_all
+            pld = {
+                "version": version_tag,
+                "status": status,
+                "gpu_profile": gpu_prof,
+                "wall_clock_seconds": round(wall_s, 2),
+                "donor_cache_seconds": donor_cache_seconds,
+                "compile_seconds": compile_seconds,
+                "compile_seconds_by_template": compile_secs_by_tpl,
+                "compile_seed": int(args.compile_seed),
+                "full_val_checkpoints": bool(args.full_test_checkpoints or args.ablate_stages),
+                "stop_at_step_arm": int(args.stop_at_step or 800) if args.ablate_stages else args.stop_at_step,
+                "estimated_cus_billed": round((wall_s / 3600.0) * gpu_prof["estimated_cu_per_hr"], 4),
+                "vocab_size": VOCAB_SIZE,
+                "seq_len": SEQ_LEN,
+                "max_train_tokens": args.max_train_tokens,
+                "val_blocks_count": int(val_blocks.shape[0]),
+                "test_blocks_count": int(test_blocks.shape[0]),
+                "early_induction_gate": {
+                    "status": "diagnostic_only_not_enforced",
+                    "note": "Step-0 induction gain is logged as a diagnostic only; training proceeds regardless of threshold.",
+                    "real": g_real,
+                    "placebo_doc_shuffle": g_pl,
+                },
+                "donor_metas": donor_metas,
+                "compile_diags": compile_diags,
+                "summaries": summaries,
+            }
+            out_path.write_text(json.dumps(pld, indent=2) + "\n", encoding="utf-8")
+            return pld
+
+        use_full_val = bool(args.full_test_checkpoints or args.ablate_stages)
+
+        # Run scratch first so we can measure steps_to_beat_scratch_val_ppl on compiled arms
         scratch_runs: list[dict[str, Any]] = []
         for s in args.seeds:
             torch.manual_seed(s)
             m = build_15m_v2_transformer(
                 vocab_size=VOCAB_SIZE, d_model=D_MODEL, n_layers=N_LAYERS, n_heads=N_HEADS, d_ff=D_FF, max_seq_len=SEQ_LEN
             ).to(device)
-            r = train_vanilla_student("scratch", s, m, train_blocks, test_blocks, test_utf8_bytes, device, args.batch_size, args.smoke_steps, embed_warmup_scale=1.0)
-            print(f"[track_a_v3] Done scratch s={s}: ppl={r['test_perplexity']:.4f} bpb={r['test_bpb']:.5f} ({r['train_seconds']}s)", flush=True)
+            r = train_vanilla_student(
+                "scratch", s, m, train_blocks, test_blocks, test_utf8_bytes, device, args.batch_size,
+                args.smoke_steps, embed_warmup_scale=1.0, val_blocks=val_blocks, val_utf8_bytes=val_utf8_bytes,
+                full_val_checkpoints=use_full_val, eval_test_at_step800=args.ablate_stages, compile_overhead_seconds=0.0,
+            )
+            print(f"[track_a_{version_tag}] Done scratch s={s}: val={r['val_perplexity']:.4f} test={r['test_perplexity']:.4f} bpb={r['test_bpb']:.5f} ({r['train_seconds']}s)", flush=True)
             scratch_runs.append(r)
         summaries.append(_aggregate(scratch_runs))
-        scratch_mean_ppl = summaries[0]["mean_test_ppl"]
+        scratch_mean_val_ppl = summaries[0]["mean_val_ppl"]
+        _flush_receipt("in_progress")
 
-        compiled_arms = [
-            ("spectral_floor_m7", "spectral", 1.0),
-            ("compiled_placebo_doc_shuffle", placebo_mod, 1.0),
-            ("compiled_stage12_rosetta_attn", stage12_mod, 1.0),
-            ("compiled_real_full", real_full_mod, 1.0),
-            ("compiled_real_no_smollm", no_smollm_mod, 1.0),
-        ]
-        for arm_name, template, emb_wu in compiled_arms:
+        if args.ablate_stages:
+            stop_n = int(args.stop_at_step or 800)
+            compiled_arms: list[tuple[str, Any, float, int | None]] = [
+                ("compiled_placebo_doc_shuffle", placebo_mod, c_pl, args.smoke_steps),
+                ("compiled_stage1_only", s1_mod, c_s1, args.smoke_steps),
+                ("compiled_stage2_only", s2_mod, c_s2, args.smoke_steps),
+                ("compiled_stage12_rosetta_attn", s12_mod, c_s12, args.smoke_steps),
+                ("compiled_stage12_no_smollm", s12_nosm_mod, c_s12_nosm, args.smoke_steps),
+                ("compiled_stage12_single_donor_qwen25", s12_single_mod, c_s12_single, args.smoke_steps),
+                ("compiled_stage12_compile_seed43", s12_seed43_mod, c_s12_43, args.smoke_steps),
+                (f"compiled_stage12_stop{stop_n}", s12_mod, c_s12, stop_n if args.smoke_steps is None else args.smoke_steps),
+            ]
+        else:
+            compiled_arms = [
+                ("spectral_floor_m7", "spectral", 0.0, args.smoke_steps),
+                ("compiled_placebo_doc_shuffle", placebo_mod, c_pl, args.smoke_steps),
+                ("compiled_stage12_rosetta_attn", s12_mod, c_s12, args.smoke_steps),
+                ("compiled_real_full", real_full_mod, c_full, args.smoke_steps),
+                ("compiled_real_no_smollm", no_smollm_mod, c_nosm, args.smoke_steps),
+            ]
+
+        for arm_name, template, c_sec, max_st in compiled_arms:
             runs = []
             for s in args.seeds:
                 if template == "spectral":
@@ -1057,44 +1195,26 @@ def main(argv: list[str] | None = None) -> int:
                     m = copy.deepcopy(template).to(device)
                 r = train_vanilla_student(
                     arm_name, s, m, train_blocks, test_blocks, test_utf8_bytes, device, args.batch_size,
-                    args.smoke_steps, embed_warmup_scale=emb_wu, embed_warmup_steps=150, scratch_ref_ppl=scratch_mean_ppl,
+                    max_st, embed_warmup_scale=1.0, embed_warmup_steps=150, scratch_ref_ppl=scratch_mean_val_ppl,
+                    val_blocks=val_blocks, val_utf8_bytes=val_utf8_bytes,
+                    full_val_checkpoints=use_full_val, eval_test_at_step800=args.ablate_stages,
+                    compile_overhead_seconds=c_sec,
                 )
                 print(
-                    f"[track_a_v3] Done {arm_name} s={s}: ppl={r['test_perplexity']:.4f} bpb={r['test_bpb']:.5f} "
-                    f"ind0={r['step0_induction']['induction_gain']:.3f} ({r['train_seconds']}s)",
+                    f"[track_a_{version_tag}] Done {arm_name} s={s}: val={r['val_perplexity']:.4f} test={r['test_perplexity']:.4f} "
+                    f"bpb={r['test_bpb']:.5f} step800_test={r['step800_full_test_ppl']} "
+                    f"ind0={r['step0_induction']['induction_gain']:.3f} ({r['train_seconds']}s + {c_sec:.1f}s compile)",
                     flush=True,
                 )
                 runs.append(r)
             summaries.append(_aggregate(runs))
+            _flush_receipt("in_progress")
 
-        wall_s = time.perf_counter() - t_all
-        payload = {
-            "version": "v3.1",
-            "status": "smoke_ok" if args.smoke_steps else "verified_gpu_run",
-            "gpu_profile": gpu_prof,
-            "wall_clock_seconds": round(wall_s, 2),
-            "compile_seconds": compile_seconds,
-            "compile_seed": int(args.compile_seed),
-            "estimated_cus_billed": round((wall_s / 3600.0) * gpu_prof["estimated_cu_per_hr"], 4),
-            "vocab_size": VOCAB_SIZE,
-            "seq_len": SEQ_LEN,
-            "max_train_tokens": args.max_train_tokens,
-            "early_induction_gate": {"real_full": g_real, "placebo_doc_shuffle": g_pl},
-            "donor_metas": donor_metas,
-            "compile_diags": {
-                "real_full": diag_full,
-                "stage12_only": diag_s12,
-                "placebo_doc_shuffle": diag_pl,
-                "real_no_smollm": diag_nosm,
-            },
-            "summaries": summaries,
-        }
-        out_path = args.out or (args.work_dir / "results" / "track_a_v3_1_receipts.json")
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        print("=== TRACK_A_V3_1_RECEIPT_JSON_START ===", flush=True)
+        payload = _flush_receipt("smoke_ok" if args.smoke_steps else "verified_gpu_run")
+        tag_u = "V3_2" if args.ablate_stages else "V3_1"
+        print(f"=== TRACK_A_{tag_u}_RECEIPT_JSON_START ===", flush=True)
         print(json.dumps(payload), flush=True)
-        print("=== TRACK_A_V3_1_RECEIPT_JSON_END ===", flush=True)
+        print(f"=== TRACK_A_{tag_u}_RECEIPT_JSON_END ===", flush=True)
         return 0
     finally:
         if not args.dry_run_cpu and not args.no_unassign:

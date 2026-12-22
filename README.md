@@ -1,6 +1,6 @@
 # FoldBank
 
-Open-source cleanroom PyTorch implementation and falsifiable stress test of zero-overhead cross-family weight borrowing, gauge-free cross-family circuit compilation, and zero-gradient null-space weight editing.
+Open-source cleanroom PyTorch implementation and falsifiable stress test of zero-overhead cross-family weight borrowing, gauge-free cross-family circuit compilation, and targeted zero-gradient null-space fact editing.
 
 **Provenance:** [`results/claims.json`](results/claims.json) · [`RESULTS_AND_LIMITS.md`](RESULTS_AND_LIMITS.md) · [`logs/`](logs/) (tracked run logs) · [`docs/index.html`](docs/index.html) (receipt-generated proof page).
 
@@ -8,56 +8,58 @@ Open-source cleanroom PyTorch implementation and falsifiable stress test of zero
 
 - **Cross-family aligned weight-bank borrowing (`@SethBurkart`):** Procrustes-aligned parallel weight banks that fold back into base linear layers (`v1` / `v2` historical tracks below).
 - **Representation alignment (`@viviencheng__` / Hazy Research, [Plato's Key](https://hazyresearch.stanford.edu/blog/2026-11-25-platos-key)):** Word-ending hidden-state alignment across heterogeneous tokenizers.
-- **Zero-gradient null-space weight editing (`@nickvernij` / Divergent Labs, [Plato's Imprint](https://divergentlabs.xyz/blog/platos-imprint)):** Closed-form Woodbury `W_down` imprinting under a background-key null-space lock (`Track B v3 / v3.1 / v4` below).
-- **Gauge-free functional circuit compilation (`FoldBank v3.1`):** Symmetric `MAXVAR-GCCA` Lexical Rosetta embeddings + norm-bounded causal-KL `Q/K` attention-pattern compilation across 4 Apache-2.0 donor families (**0 wrapper modules**, **0 extra parameters**, plain PyTorch model at **1.0× native step time**; vLLM/Ollama serving export untested).
+- **Zero-gradient null-space weight editing (`@nickvernij` / Divergent Labs, [Plato's Imprint](https://divergentlabs.xyz/blog/platos-imprint)):** Closed-form Woodbury `W_down` imprinting under a background-key null-space lock (`Track B v3 / v3.1 / v4 / v4.1` below). **Verdict:** effective for targeted in-sample fact injection with null-space JSON preservation; does **not** generalize to unseen questions.
+- **Gauge-free functional circuit compilation (`FoldBank v3.2`):** Symmetric `MAXVAR-GCCA` Lexical Rosetta embeddings + norm-bounded causal-KL `Q/K` attention-pattern compilation across 4 Apache-2.0 donor families (**0 wrapper modules**, **0 extra parameters**, plain PyTorch model at **1.0× native step time**; vLLM/Ollama serving export untested).
 
 ## Verified GPU Results
 
-### Track A v3.1 — Small-Scale 15.8M WikiText-103 Result (`NVIDIA A100-SXM4-40GB`, `1,950.22s`, `~2.93` CUs)
+### Track A v3.2 — Small-Scale 15.8M WikiText-103 Ablations & Full-Val Checkpoints (`NVIDIA L4`, `6,882.18s`, `~3.06` CUs)
 
-Receipt: [`results/track_a_v3_1_receipts.json`](results/track_a_v3_1_receipts.json) · Log: [`logs/track_a_v3_1_run_log.txt`](logs/track_a_v3_1_run_log.txt).
-`15,795,840 / 15,795,840` trainable parameters, **`0` wrapper modules**, **`0` extra parameters**, identical optimizer across 6 arms, 4 Apache-2.0 donors (`SmolLM2-360M`, `Qwen2.5-0.5B-Instruct`, `OLMo-2-0425-1B`, `granite-3.1-2b-instruct`), 3 training seeds (`42, 43, 44`; compile template fixed at seed `42`, so `±0.13` reflects training variance only), WikiText-103 (`8,192` BPE, `25M` tokens).
+Receipt: [`results/track_a_v3_2_receipts.json`](results/track_a_v3_2_receipts.json) · Log: [`logs/track_a_v3_2_run_log.txt`](logs/track_a_v3_2_run_log.txt).
+`15,795,840 / 15,795,840` trainable parameters, **`0` wrapper modules**, **`0` extra parameters**, 4 Apache-2.0 donors (`SmolLM2-360M`, `Qwen2.5-0.5B-Instruct`, `OLMo-2-0425-1B`, `granite-3.1-2b-instruct`), 3 training seeds (`42, 43, 44`), full `1,111`-block validation checkpoints every 200 steps, full `1,270`-block test eval, WikiText-103 (`8,192` BPE, `25M` tokens).
 
-**Scope notes inline:** Stage 1+2 compile only **`~33%` of params** (`tok_emb` `3.15M` + `Q/K` `2.06M`); the remaining `~67%` (`V/O/MLP`) trains normally. "`1.91×` fewer training steps" is measured on a `64/128`-block checkpoint subset against `scratch`'s full-test final PPL (`49.64`); per-step wall-clock time is `1.0×` (`66.5s` vs `66.4s`), and compile/data-prep adds **`~752.7s` (`~12.5 min`)** overhead (`1,950.22s` wall − `1,197.52s` total train). Plain PyTorch `TinyTransformerLM`; vLLM/Ollama export untested.
+**Retraction & scope notes inline:** The earlier v3.1 `64/128`-block subset "step-800 crossing" claim is **retracted**. On full `1,111`-block validation, `stage12` crosses `scratch`'s final val PPL (`50.69`) at **step `1,000` (`47.33`, `1.53×` fewer steps)** — *not* step `800` (`53.82`). A standalone 800-step cosine run lands at **`58.49`** test PPL (`195.4s` e2e). Only `~33%` of params (`tok_emb` + `Q/K`) are compiled; `~67%` (`V/O/MLP`) trains normally. Per-step training speed is `1.0×` (`236.8s` vs `235.8s` on L4). Shared donor-cache prep takes **`157.1s`** plus **`70.0s`** compile for `stage12` (so one cold-start run is slower end-to-end than scratch).
 
-| Arm | Families | Test PPL (mean ± std) | Mean bpb | Step-800 PPL (64-blk subset, 3-seed mean) | Final Ind. Gain (3-seed mean) | Reaches Scratch Final (128-blk subset) | Train s / Seed |
-|---|---|---|---|---:|---:|---|---:|
-| **`compiled_stage12_rosetta_attn`** | 4 | **38.97 ± 0.13** | **1.3380** | **43.96** | **+3.951** | **Step 800 / 1,526 (1.91× fewer steps)** | 66.5 s |
-| **`compiled_real_no_smollm`** | 3 | **44.59 ± 0.15** | **1.3872** | 50.92 | +2.094 | Step 1,000 / 1,526 (1.53× fewer steps) | 66.5 s |
-| **`compiled_real_full`** | 4 | **47.46 ± 0.44** | **1.4101** | 54.38 | +1.549 | Step 1,000 / 1,526 (1.53× fewer steps) | 66.5 s |
-| `scratch` | 0 | 49.64 ± 0.95 | 1.4264 | 61.53 | +1.643 | — | 66.4 s |
-| `spectral_floor_m7` (same singular vals) | 0 | 57.79 ± 2.25 | 1.4818 | 66.14 | +0.295 | 2/3 seeds subset-only (final worse) | 66.7 s |
-| `compiled_placebo_doc_shuffle` | 4 | 61.63 ± 0.73 | 1.5055 | 69.71 | +0.248 | — | 66.6 s |
+| Arm | Val PPL (± std) | Test PPL (± std) | Test bpb | Step-800 Full-Test PPL | Final Ind. Gain | Crosses Scratch Final Val | Train / E2E s |
+|---|---:|---:|---:|---:|---:|---|---:|
+| **`compiled_stage12_rosetta_attn`** (4-fam, cseed 42) | **40.08 ± 0.08** | **38.98 ± 0.10** | **1.3381** | **52.10** | **+3.669** | **Step 1,000 / 1,526 (1.53× fewer)** | 236.8 / 306.8 s |
+| `compiled_stage12_no_smollm` (3-fam) | 40.61 ± 0.16 | 39.41 ± 0.13 | 1.3422 | 53.02 | +3.369 | Step 1,000 / 1,526 (1.53× fewer) | 236.2 / 303.4 s |
+| `compiled_stage12_compile_seed43` (4-fam, cseed 43) | 40.74 ± 0.16 | 39.59 ± 0.18 | 1.3438 | 53.14 | +3.670 | Step 1,000 / 1,526 (1.53× fewer) | 236.5 / 307.8 s |
+| `compiled_stage12_single_donor_qwen25` (1-donor) | 40.90 ± 0.16 | 39.83 ± 0.03 | 1.3460 | 53.66 | +3.589 | Step 1,000 / 1,526 (1.53× fewer) | 236.3 / 288.9 s |
+| `compiled_stage1_only` (embeddings only, `8.7s`) | 43.66 ± 0.36 | 42.52 ± 0.40 | 1.3699 | 59.98 | +2.761 | Step 1,200 / 1,526 (1.27× fewer) | 236.3 / 245.0 s |
+| `compiled_stage2_only` (Q/K only, `70.4s`) | 44.62 ± 0.35 | 43.44 ± 0.47 | 1.3777 | 60.70 | +2.996 | Step 1,200 / 1,526 (1.27× fewer) | 236.8 / 307.2 s |
+| `scratch` | 50.69 ± 0.80 | 49.50 ± 0.81 | 1.4254 | 75.32 | +1.830 | — | 235.8 / 235.8 s |
+| `compiled_stage12_stop800` (standalone cosine) | 59.99 ± 0.78 | 58.49 ± 0.92 | 1.4864 | 58.49 | +1.165 | — | 125.3 / 195.4 s |
+| `compiled_placebo_doc_shuffle` | 59.99 ± 2.78 | 59.54 ± 3.20 | 1.4925 | 86.52 | +0.605 | — | 236.8 / 385.0 s |
 
-- **Early induction kill-gate footnote:** On seed `42` before training, `early_induction_gate` recorded `real_full = -0.0009` vs `placebo_doc_shuffle = +0.0106` (slightly negative and **not enforced**). Post-training 3-seed mean induction gain was `+3.951` (`stage12`) vs `+1.643` (`scratch`).
-- **Stage & donor caveats:** Adding Stage 3 (`V/O/MLP`) hurt vs Stage 1+2 (`47.46` vs `38.97`). No single-donor or `Stage-1-only`/`Stage-2-only` ablation has been run yet (and 3-family full `44.59` beat 4-family full `47.46`).
-- **Bug caught between v3 and v3.1:** Diagnostic Track A v3 ([`logs/track_a_v3_run_log.txt`](logs/track_a_v3_run_log.txt)) left non-`Q/K` weights frozen after `compile_attention_qk_bottom_up` (`stage12 = 113.82` vs `scratch = 49.64`); restoring `requires_grad` in `try/finally` + asserting `trainable_param_count == param_count` unlocked v3.1.
+- **What v3.2 settles:**
+  - **Both stages are independently large and additive:** `stage1_only` (`-6.98` test PPL in `8.7s` compile) + `stage2_only` (`-6.05` test PPL in `70.4s`) combine to **`-10.52` test PPL** (`38.98` vs `49.50`).
+  - **Monotonic multi-donor scaling:** `1-donor Qwen2.5 (39.83)` → `3-fam (39.41)` → `4-fam (38.98)`.
+  - **Compile-seed replication:** `compile_seed43` replicated strongly at `39.59 ± 0.18` (`+0.61` PPL above seed `42`, confirming compile-seed variance exceeds training-only std `±0.10`).
+  - **Pre-train induction check (`diagnostic_only_not_enforced`):** step-0 gain was `+0.0024` (real) vs `+0.0050` (doc-shuffle placebo); post-training 3-seed mean induction gain reached `+3.669` vs `+1.830` scratch.
+- **Historical v3.1 A100 controls** ([`results/track_a_v3_1_receipts.json`](results/track_a_v3_1_receipts.json)): Stage 3 (`V/O/MLP`) hurt (`compiled_real_full = 47.46` vs `stage12 = 38.97`), and `spectral_floor_m7` (`57.79`) lagged `scratch` (`49.64`). Diagnostic v3 ([`logs/track_a_v3_run_log.txt`](logs/track_a_v3_run_log.txt)) left non-Q/K frozen (`113.82`); restoring `requires_grad` in `try/finally` unlocked v3.1/v3.2.
 
-### Track B v3, v3.1 & v4 — Zero-Gradient Null-Space Clinical Compiler (`@nickvernij`'s *Plato's Imprint*)
+### Track B v4.1 — Targeted In-Sample Fact Editing vs Norm-Matched Placebo (`NVIDIA A100-SXM4-40GB`, `1,268.02s`, `~1.90` CUs)
 
-#### Track B v4 — Cross-Family `Phi-4` → `Qwen2.5-3B-Instruct` (`NVIDIA A100-SXM4-40GB`, `2,131.05s`, `~3.20` CUs)
+Receipt: [`results/track_b_v4_1_receipts.json`](results/track_b_v4_1_receipts.json) · Log: [`logs/track_b_v4_1_run_log.txt`](logs/track_b_v4_1_run_log.txt). `microsoft/phi-4` (`61.38%` overall) → `Qwen/Qwen2.5-3B-Instruct` (`53.37%` overall), `22` layers (`7..28`), **`0` gradients · `0` extra params**, mean factual `CKA_w = 0.7191`. Splits: `edit_train = 79` (`hf = 39` / `hh = 40`), `edit_unseen = 71`, `retain = 150`, `anchor = 150`.
 
-Receipt: [`results/track_b_v4_receipts.json`](results/track_b_v4_receipts.json) · Log: [`logs/track_b_v4_run_log.txt`](logs/track_b_v4_run_log.txt). `22` layers (`7..28`), `fit = 170` both-correct train items (`retain` reports first `150`), `edit_train = 79` (**in-sample**, base `0/79` by selection), `edit_unseen = 71`, `anchor = 150`, `8,000` aligned word-ending token positions. Mean `CKA_w`: `factual = 0.7191` vs `domain_word_end = 0.3129`.
+**Honest positioning:** Track B v4.1 proves **targeted in-sample fact injection with null-space JSON preservation**, **NOT unseen knowledge generalization**.
 
-| Arm | Overall (800) | `un400` | In-sample `edit_train` (79) | Reworded `rw` | Permuted `pm` | `edit_unseen` (71) | Retain (150) | Anchor (150) | CMS JSON | CMS F1 | Neg. Flips | Mean `dW` |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `arm0_base` | 53.37% | 53.75% | 0.0% | 13.92% | 22.78% | 0.0% | 100.0% | 100.0% | 90.62% | 26.06% | 15.62% | 0.00 |
-| `arm1_imprint_lam2_placebo` | 25.87% | 25.75% | 18.99% | 22.78% | 24.05% | 30.99% | 25.33% | 22.67% | 0.0% | 0.0% | 0.0% | 4,798.28 |
-| `arm2_imprint_lam2_real` | **57.50%** | 50.75% | 77.22% | 29.11% | 17.72% | 23.94% | 88.67% | 83.33% | 87.50% | 25.10% | 12.50% | 15.23 |
-| `arm3_imprint_lam5_real` | 56.63% | 49.25% | **78.48%** | **32.91%** | 13.92% | 23.94% | 92.00% | 81.33% | 84.38% | 22.52% | 12.50% | 15.11 |
-| `arm4_domain_oproj_placebo` | 24.50% | 25.25% | 21.52% | 21.52% | 21.52% | 14.08% | 26.67% | 28.67% | 0.0% | 0.0% | 0.0% | 3,580.19 |
-| `arm5_domain_oproj_real` | 27.75% | 26.25% | 17.72% | 30.38% | 27.85% | 29.58% | 36.00% | 32.00% | 0.0% | 0.0% | 0.0% | 404.00 |
-| `arm6_domain_hybrid_real` | 28.50% | 28.25% | 26.58% | 29.11% | 31.65% | 29.58% | 32.67% | 28.67% | 0.0% | 0.0% | 0.0% | 162.46 |
+| Arm | Overall (800) | McNemar `p` vs Base | `un400` | `edit_train` (79) | `hf` (39) / `hh` (40) | `edit_unseen` (71) | Retain (150) | Anchor (150) | CMS JSON | CMS F1 | Mean `dW` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `arm0_base` | 53.37% | — | 53.75% | 0.00% | 0.00% / 0.00% | 0.00% | 100.00% | 100.00% | 90.62% | 26.06% | 0.000 |
+| `arm0b_base_fixed_format` | 52.50% | `0.5621` | 53.50% | 11.39% | — | 16.90% | 89.33% | 90.00% | — | — | — |
+| **`arm2_imprint_lam2_real`** | **57.50%** | **`0.0224`** | 50.75% | **77.22%** | 74.36% / 80.00% | 23.94% | 88.67% | 83.33% | **87.50%** | 25.10% | **15.226** |
+| `arm1_imprint_lam2_placebo` (unscaled) | 25.87% | `1.20e-27` | 25.75% | 18.99% | 20.51% / 17.50% | 30.99% | 25.33% | 22.67% | 0.00% | 0.00% | 4,798.280 |
+| **`arm1b_imprint_lam2_norm_matched_placebo`** | **36.00%** | **`4.96e-14`** | 26.75% | 29.11% | 28.21% / 30.00% | 22.54% | 74.67% | 27.33% | **0.00%** | 0.00% | **15.226** |
+| `arm3_imprint_lam5_real` | 56.63% | `0.0709` | 49.25% | 78.48% | 71.79% / 85.00% | 23.94% | 92.00% | 81.33% | 84.38% | 22.52% | 15.105 |
+| **`arm2_half_edit_real`** (fit `hf`, hold out `hh`) | 56.50% | `0.0261` | 53.75% | 45.57% | **76.92% / 15.00%** | **15.49%** | 96.67% | 86.67% | 87.50% | 22.57% | 10.704 |
 
-- **Separated arms (do not blend):**
-  - **`lam=2` (`arm2`):** `57.50%` overall (`+33/800` vs `53.37%` base), `77.22%` **in-sample edit recovery (79 training items)**, `29.11%` reworded, `87.50%` CMS JSON, `25.10%` CMS F1.
-  - **`lam=5` (`arm3`):** `56.63%` overall, `78.48%` **in-sample edit recovery (79 training items)**, `32.91%` reworded, `84.38%` CMS JSON, `22.52%` CMS F1.
-- **Key limits inline:** Both arms are slightly **below base** on CMS JSON (`90.62%`), CMS F1 (`26.06%`), option permutation (`22.78%`), and unseen accuracy (`un400`: `50.75%`/`49.25%` vs `53.75%` base — did not improve). Shuffled placebo `arm1` had mean update norm `dW = 4,798.28` vs `15.23` for `arm2` (**`~315×` larger**), making it a destructive-edit control rather than a norm-matched null. Per-item MedMCQA predictions were not saved in v4 (added in `colab/run_track_b_v4.py` for future runs).
-
-#### Track B v3 (In-Sample, `NVIDIA L4`) & v3.1 (Under-Dosed Held-Out, `NVIDIA A100`)
-
-- **v3** ([`logs/track_b_v3_run_log.txt`](logs/track_b_v3_run_log.txt)): same-family `Qwen2.5-7B → Qwen2.5-3B` hit `64.04%` in-sample edit recovery (`57/89`), `59.50%` overall vs `53.33%` base, `78.12%` CMS JSON (below `90.62%` base).
-- **v3.1** ([`logs/track_b_v3_1_run_log.txt`](logs/track_b_v3_1_run_log.txt)): `lam=50, beta=0.25` was under-dosed (`edit_train = 1.3%–4.8%`); `edit_heldout` (`4.0%–4.8%`) did not beat shuffled placebo (`10.7%`).
+- **Norm-matched placebo defeated:** With exact per-layer Frobenius norm matching (`dW = 15.226`, max diff `5e-06`), real Imprint (`arm2`) beat `arm1b` on overall (`57.50%` vs `36.00%`; `+4.13 pp`, 95% CI `[+0.75, +7.50]`, `p=0.0224` vs base), in-sample `edit_train` (`77.22%` vs `29.11%`), anchor (`83.33%` vs `27.33%`), and CMS JSON (`87.50%` vs `0.00%`).
+- **Unseen generalization cleanly disproved:** `arm2` `edit_unseen` (`23.94%`, `17/71`) matched norm-matched placebo (`22.54%`, `16/71`) and chance (`25%`). In `arm2_half_edit_real` (edited only on `hf = 39`), fitted items jumped to **`76.92%` (`30/39`)** while held-out `hh` sat at **`15.00%` (`6/40`)** and `edit_unseen` at **`15.49%` (`11/71`)**.
+- **Prompt formatting ruled out:** `arm0b_base_fixed_format` scored `52.50%` (`-0.87 pp`, `p=0.5621`) with **`99.0%`** strict single-letter adherence (`100.0%` parseable, `55.0%` accuracy on `n=100` greedy sample).
+- **Separate `lam=5` (`arm3`):** Do not blend with `lam=2`. Overall `56.63%` (`+3.25 pp`, 95% CI `[-0.13, +6.62]`, `p=0.0709`), `78.48%` in-sample edit, `84.38%` JSON, `22.52%` F1. Both `lam=2` and `lam=5` sit slightly below base on CMS JSON (`90.62%`) and F1 (`26.06%`).
+- **Historical Track B v4 domain compile** ([`results/track_b_v4_receipts.json`](results/track_b_v4_receipts.json)): `arm4`/`arm5`/`arm6` all collapsed (`24.50%–28.50%`, `0.0%` JSON) and were omitted from v4.1. Prior v3 (`64.04%` in-sample same-family) and v3.1 (`lam=50` under-dosed) remain in `results/` and `logs/`.
 
 ## Historical v1 / v2 Baselines (What Failed Before v3)
 

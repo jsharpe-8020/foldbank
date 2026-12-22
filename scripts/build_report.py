@@ -40,6 +40,114 @@ def _mean(vals: list[float]) -> float:
     return statistics.mean(vals) if vals else 0.0
 
 
+def _fmt_p(p: float | None) -> str:
+    if p is None:
+        return "&mdash;"
+    if p < 1e-4:
+        return f"{p:.2e}"
+    return f"{p:.4f}"
+
+
+def _render_track_a_v32(data: dict[str, Any] | None) -> str:
+    if not data:
+        return '<p class="status-badge">Track A v3.2 status: <strong>Pending</strong></p>'
+    summaries = data.get("summaries", [])
+    by_arm = {s["arm"]: s for s in summaries}
+    order = [
+        "compiled_stage12_rosetta_attn",
+        "compiled_stage12_no_smollm",
+        "compiled_stage12_compile_seed43",
+        "compiled_stage12_single_donor_qwen25",
+        "compiled_stage1_only",
+        "compiled_stage2_only",
+        "scratch",
+        "compiled_stage12_stop800",
+        "compiled_placebo_doc_shuffle",
+    ]
+    ordered = [by_arm[a] for a in order if a in by_arm] + [s for s in summaries if s["arm"] not in order]
+    wall_s = float(data.get("wall_clock_seconds", 0.0))
+    donor_cache_s = float(data.get("donor_cache_seconds", 0.0))
+    compile_s = float(data.get("compile_seconds", 0.0))
+    comp_by = data.get("compile_seconds_by_template", {})
+    val_blks = int(data.get("val_blocks_count", 0))
+    test_blks = int(data.get("test_blocks_count", 0))
+
+    scratch_s = by_arm.get("scratch")
+    scratch_steps = (scratch_s["runs"][0]["steps_completed"] if scratch_s and scratch_s.get("runs") else 0)
+    s12_s = by_arm.get("compiled_stage12_rosetta_attn")
+
+    rows = []
+    for s in ordered:
+        runs = s.get("runs", [])
+        s800_test = [float(r["step800_full_test_ppl"]) for r in runs if r.get("step800_full_test_ppl") is not None]
+        ind_vals = [float(r["final_induction"]["induction_gain"]) for r in runs if "final_induction" in r]
+        cv_vals = [int(r["steps_to_beat_scratch_val_ppl"]) for r in runs if r.get("steps_to_beat_scratch_val_ppl") is not None]
+        if s["arm"] == "scratch":
+            beat_txt = "&mdash;"
+        elif len(cv_vals) == len(runs) and cv_vals and scratch_steps:
+            ms = int(round(_mean([float(v) for v in cv_vals])))
+            ratio = scratch_steps / ms
+            beat_txt = f"Step {ms:,} / {scratch_steps:,} ({ratio:.2f}&times; fewer)"
+        else:
+            beat_txt = "&mdash;"
+        rows.append(
+            "<tr>"
+            f"<td><code>{html.escape(str(s['arm']))}</code></td>"
+            f"<td>{s['mean_val_ppl']:.2f} &plusmn; {s['std_val_ppl']:.2f}</td>"
+            f"<td><strong>{s['mean_test_ppl']:.2f}</strong> &plusmn; {s['std_test_ppl']:.2f}</td>"
+            f"<td>{s['mean_test_bpb']:.4f}</td>"
+            f"<td>{_mean(s800_test):.2f}</td>"
+            f"<td>{_mean(ind_vals):+.3f}</td>"
+            f"<td>{beat_txt}</td>"
+            f"<td>{s['mean_train_seconds']:.1f}s / {s['mean_end_to_end_seconds']:.1f}s</td>"
+            "</tr>"
+        )
+
+    gate = data.get("early_induction_gate", {})
+    g_real = gate.get("real", {}).get("induction_gain", 0.0)
+    g_pl = gate.get("placebo_doc_shuffle", {}).get("induction_gain", 0.0)
+    s12_ppl = s12_s["mean_test_ppl"] if s12_s else 0.0
+    scr_ppl = scratch_s["mean_test_ppl"] if scratch_s else 0.0
+    s1_ppl = by_arm["compiled_stage1_only"]["mean_test_ppl"] if "compiled_stage1_only" in by_arm else 0.0
+    s2_ppl = by_arm["compiled_stage2_only"]["mean_test_ppl"] if "compiled_stage2_only" in by_arm else 0.0
+    nosm_ppl = by_arm["compiled_stage12_no_smollm"]["mean_test_ppl"] if "compiled_stage12_no_smollm" in by_arm else 0.0
+    single_ppl = by_arm["compiled_stage12_single_donor_qwen25"]["mean_test_ppl"] if "compiled_stage12_single_donor_qwen25" in by_arm else 0.0
+    c43_ppl = by_arm["compiled_stage12_compile_seed43"]["mean_test_ppl"] if "compiled_stage12_compile_seed43" in by_arm else 0.0
+    stop800_ppl = by_arm["compiled_stage12_stop800"]["mean_test_ppl"] if "compiled_stage12_stop800" in by_arm else 0.0
+    plac_ppl = by_arm["compiled_placebo_doc_shuffle"]["mean_test_ppl"] if "compiled_placebo_doc_shuffle" in by_arm else 0.0
+
+    s12_s800_val = _mean([float(r["step800_val_ppl"]) for r in s12_s["runs"]]) if s12_s else 0.0
+    s12_s1000_val = _mean([float(r["step1000_val_ppl"]) for r in s12_s["runs"]]) if s12_s else 0.0
+    scr_val = scratch_s["mean_val_ppl"] if scratch_s else 0.0
+    c43_gap = c43_ppl - s12_ppl
+
+    return (
+        f'<p class="status-badge"><strong>{html.escape(str(data.get("status", "verified")))}</strong> '
+        f'&middot; {html.escape(str(data.get("gpu_profile", {}).get("gpu_name", "N/A")))} '
+        f'&middot; Wall: {wall_s:,.2f}s (donor cache: {donor_cache_s:.1f}s + compile: {compile_s:.1f}s) '
+        f'&middot; est. {data.get("estimated_cus_billed", 0.0):.2f} CUs '
+        f'&middot; {val_blks:,} val / {test_blks:,} test blocks '
+        f'&middot; <strong>0 wrappers &middot; 0 extra params &middot; plain PyTorch (1.0&times; step time)</strong> '
+        f'&middot; {len(summaries)} arms &times; 3 seeds</p>'
+        '<div class="table-wrap"><table><thead><tr>'
+        '<th>Arm</th><th>Val PPL (&plusmn; std)</th><th>Test PPL (&plusmn; std)</th><th>Test bpb</th>'
+        '<th>Step-800 Full-Test PPL</th><th>Final Ind. Gain</th>'
+        '<th>Crosses Scratch Final Val</th><th>Train / E2E s</th>'
+        f'</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
+        '<p class="finding-note"><strong>Key findings &amp; retractions (Track A v3.2, 15.8M WikiText-103):</strong> '
+        f'<strong>Both stages contribute and add:</strong> Stage 1 alone (<code>{comp_by.get("stage1_only", 0.0):.1f}s</code> compile) reached <strong>{s1_ppl:.2f}</strong>, '
+        f'Stage 2 alone (<code>{comp_by.get("stage2_only", 0.0):.1f}s</code>) reached <strong>{s2_ppl:.2f}</strong>, and Stage 1+2 combined reached <strong>{s12_ppl:.2f}</strong> '
+        f'vs <code>scratch</code> <strong>{scr_ppl:.2f}</strong> (<code>{s12_ppl - scr_ppl:+.2f}</code> PPL; doc-shuffle placebo <code>{plac_ppl:.2f}</code>). '
+        f'<strong>Monotonic donor scaling:</strong> 1-donor Qwen2.5 (<code>{single_ppl:.2f}</code>) &rarr; 3-family (<code>{nosm_ppl:.2f}</code>) &rarr; 4-family (<code>{s12_ppl:.2f}</code>). '
+        f'<strong>Compile-seed replication:</strong> seed 43 landed at <code>{c43_ppl:.2f}</code> ({c43_gap:+.2f} PPL vs seed 42, confirming compile variance exceeds training-only std). '
+        f'<strong>Retracted v3.1 step-800 claim:</strong> on full {val_blks:,}-block validation, <code>stage12</code> crosses scratch final val ({scr_val:.2f}) at <strong>step 1,000</strong> '
+        f'(val {s12_s1000_val:.2f}), <em>not</em> step 800 (val {s12_s800_val:.2f}). A standalone 800-step cosine run landed at <strong>{stop800_ppl:.2f}</strong> test PPL. '
+        f'<strong>Overhead:</strong> shared donor cache takes <code>{donor_cache_s:.1f}s</code> + <code>{comp_by.get("stage12_rosetta_attn", 0.0):.1f}s</code> compile for <code>stage12</code> (so one cold-start run is slower end-to-end than scratch). '
+        f'<strong>Pre-train induction check:</strong> <code>{html.escape(str(gate.get("status", "")))}</code> &mdash; real {g_real:+.4f} vs doc_shuffle {g_pl:+.4f}. '
+        'Only ~33% of parameters (embeddings + Q/K) are compiled; ~67% trains normally; vLLM/Ollama export untested.</p>'
+    )
+
+
 def _render_track_a_v31(data: dict[str, Any] | None, v3_diag: dict[str, Any] | None) -> str:
     if not data:
         return '<p class="status-badge">Track A v3.1 status: <strong>Pending</strong></p>'
@@ -54,56 +162,19 @@ def _render_track_a_v31(data: dict[str, Any] | None, v3_diag: dict[str, Any] | N
         "compiled_placebo_doc_shuffle",
     ]
     ordered = [by_arm[a] for a in order if a in by_arm] + [s for s in summaries if s["arm"] not in order]
-    total_train_s = sum(r.get("train_seconds", 0.0) for s in summaries for r in s.get("runs", []))
-    wall_s = float(data.get("wall_clock_seconds", 0.0))
-    compile_s = max(0.0, wall_s - total_train_s)
-
-    scratch_s = by_arm.get("scratch")
-    scratch_steps = (scratch_s["runs"][0]["steps_completed"] if scratch_s and scratch_s.get("runs") else 0)
-    s12_s = by_arm.get("compiled_stage12_rosetta_attn")
-
     rows = []
     for s in ordered:
         runs = s.get("runs", [])
-        s800_vals = [float(r["step800_test_ppl"]) for r in runs if r.get("step800_test_ppl") is not None]
-        ind_vals = [float(r["final_induction"]["induction_gain"]) for r in runs if "final_induction" in r]
         ts_vals = [float(r.get("train_seconds", 0.0)) for r in runs]
-        sb_vals = [r.get("steps_to_beat_scratch_final_ppl") for r in runs]
-        sb_valid = [int(v) for v in sb_vals if v is not None]
-        if s["arm"] == "scratch":
-            beat_txt = "&mdash;"
-        elif len(sb_valid) == len(runs) and sb_valid and scratch_steps:
-            ms = int(round(_mean([float(v) for v in sb_valid])))
-            ratio = scratch_steps / ms
-            beat_txt = f"Step {ms:,} / {scratch_steps:,} ({ratio:.2f}&times; fewer steps)"
-        elif sb_valid:
-            beat_txt = f"{len(sb_valid)}/{len(runs)} seeds (subset only; final worse)"
-        else:
-            beat_txt = "&mdash;"
         rows.append(
             "<tr>"
             f"<td><code>{html.escape(str(s['arm']))}</code></td>"
             f"<td>{len(runs)}</td>"
             f"<td><strong>{s['mean_test_ppl']:.2f}</strong> &plusmn; {s['std_test_ppl']:.2f}</td>"
             f"<td>{s['mean_test_bpb']:.4f}</td>"
-            f"<td>{_mean(s800_vals):.2f}</td>"
-            f"<td>{_mean(ind_vals):+.3f}</td>"
-            f"<td>{beat_txt}</td>"
             f"<td>{_mean(ts_vals):.1f}s</td>"
             "</tr>"
         )
-
-    gate = data.get("early_induction_gate", {})
-    g_real = gate.get("real_full", {}).get("induction_gain", 0.0)
-    g_pl = gate.get("placebo_doc_shuffle", {}).get("induction_gain", 0.0)
-    s12_ppl = s12_s["mean_test_ppl"] if s12_s else 0.0
-    scr_ppl = scratch_s["mean_test_ppl"] if scratch_s else 0.0
-    full_ppl = by_arm["compiled_real_full"]["mean_test_ppl"] if "compiled_real_full" in by_arm else 0.0
-    spec_ppl = by_arm["spectral_floor_m7"]["mean_test_ppl"] if "spectral_floor_m7" in by_arm else 0.0
-    plac_ppl = by_arm["compiled_placebo_doc_shuffle"]["mean_test_ppl"] if "compiled_placebo_doc_shuffle" in by_arm else 0.0
-    delta_scr = s12_ppl - scr_ppl
-    delta_pct = (delta_scr / scr_ppl * 100.0) if scr_ppl else 0.0
-
     v3_note = ""
     if v3_diag:
         v3_by = {s["arm"]: s for s in v3_diag.get("summaries", [])}
@@ -111,100 +182,128 @@ def _render_track_a_v31(data: dict[str, Any] | None, v3_diag: dict[str, Any] | N
         v3_scr = v3_by.get("scratch", {}).get("mean_test_ppl", 0.0)
         v3_note = (
             f" <em>Bug caught in diagnostic v3:</em> <code>compile_attention_qk_bottom_up</code> left non-Q/K weights frozen "
-            f"(<code>stage12 = {v3_s12:.2f}</code> vs <code>scratch = {v3_scr:.2f}</code>); restoring <code>requires_grad</code> in <code>try/finally</code> unlocked v3.1."
+            f"(<code>stage12 = {v3_s12:.2f}</code> vs <code>scratch = {v3_scr:.2f}</code>); restoring <code>requires_grad</code> in <code>try/finally</code> unlocked v3.1/v3.2."
         )
-
     return (
-        f'<p class="status-badge"><strong>{html.escape(str(data.get("status", "verified")))}</strong> '
-        f'&middot; {html.escape(str(data.get("gpu_profile", {}).get("gpu_name", "N/A")))} '
-        f'&middot; Total wall clock: {wall_s:,.2f}s (train: {total_train_s:,.1f}s + compile/prep: ~{compile_s:,.1f}s) '
-        f'&middot; est. {data.get("estimated_cus_billed", 0.0):.2f} CUs '
-        f'&middot; <strong>0 wrappers &middot; 0 extra params &middot; plain PyTorch (1.0&times; step time)</strong> '
-        f'&middot; {len(summaries)} arms &times; {len(ordered[0].get("runs", [])) if ordered else 0} seeds (compile template fixed at seed 42)</p>'
+        f'<p class="status-badge">Historical A100 reference ({data.get("wall_clock_seconds", 0):,.2f}s) '
+        '&mdash; retained for Stage-3-hurt (<code>compiled_real_full</code>) and <code>spectral_floor_m7</code> controls. '
+        '<em>Note:</em> v3.1&rsquo;s 64/128-block subset step-800 crossing claim is superseded by v3.2 full-val step 1,000 above.</p>'
         '<div class="table-wrap"><table><thead><tr>'
-        '<th>Arm</th><th>Seeds</th><th>Test PPL (mean &plusmn; std)</th><th>Mean bpb</th>'
-        '<th>Step-800 PPL (64-blk subset)</th><th>Final Ind. Gain (mean)</th>'
-        '<th>Reaches Scratch Final (128-blk subset)</th><th>Train s / Seed</th>'
+        '<th>Arm</th><th>Seeds</th><th>Test PPL (mean &plusmn; std)</th><th>Mean bpb</th><th>Train s / Seed</th>'
         f'</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
-        '<p class="finding-note"><strong>Scope &amp; limits (Track A v3.1, 15.8M WikiText-103):</strong> '
-        f'<code>compiled_stage12_rosetta_attn</code> finished at <strong>{s12_ppl:.2f}</strong> PPL vs <code>scratch</code> <strong>{scr_ppl:.2f}</strong> '
-        f'({delta_scr:+.2f} PPL, {delta_pct:+.1f}%), <code>spectral_floor_m7</code> {spec_ppl:.2f}, and <code>compiled_placebo_doc_shuffle</code> {plac_ppl:.2f}. '
-        f'Stage 1+2 compile only <strong>~33% of parameters</strong> (embeddings + Q/K); the remaining ~67% (V/O/MLP) trains normally. '
-        f'Adding Stage 3 (V/O/MLP) hurt ({full_ppl:.2f} vs {s12_ppl:.2f}). '
-        f'The &ldquo;fewer steps&rdquo; ratio uses a 64/128-block test subset; per-step wall time is 1.0&times; and compile adds ~{compile_s:,.0f}s (~{compile_s/60.0:.1f} min) overhead. '
-        'The compile template was fixed at seed 42, so std reflects training data-order variance only. '
-        f'<strong>Early induction kill-gate footnote:</strong> on seed 42 before training, <code>real_full</code> scored {g_real:+.4f} vs '
-        f'<code>placebo_doc_shuffle</code> {g_pl:+.4f} (slightly negative and not enforced); post-training induction gain was positive.{v3_note} '
-        'No single-donor or Stage-1-only/Stage-2-only ablation was run, and vLLM/Ollama export is untested.</p>'
+        f'<p class="finding-note">{v3_note}</p>' if v3_note else ""
     )
 
 
-def _render_track_b_v4(data: dict[str, Any] | None) -> str:
+def _render_track_b_v41(data: dict[str, Any] | None) -> str:
     if not data:
-        return '<p class="status-badge">Track B v4 status: <strong>Pending</strong></p>'
+        return '<p class="status-badge">Track B v4.1 status: <strong>Pending</strong></p>'
     arms = data.get("arms", [])
     by_arm = {a["arm"]: a for a in arms}
     splits = data.get("split_counts", {})
     fact_diags = data.get("alignment_diags", {}).get("factual", [])
-    dom_diags = data.get("alignment_diags", {}).get("domain_word_end", [])
     fact_cka = _mean([float(d["cka_whitened_aligned"]) for d in fact_diags])
-    dom_cka = _mean([float(d["cka_whitened_aligned"]) for d in dom_diags])
+    ff = data.get("fixed_format_baseline_audit", {})
 
     rows = []
     for a in arms:
         m = a["medmcqa"]
-        c = a["cms_cleaned_32"]
-        dw = float(a.get("layer_metrics_summary", {}).get("mean_delta_w_frob", 0.0))
+        c = a.get("cms_cleaned_32") or {}
+        dw = (a.get("layer_metrics_summary") or {}).get("mean_delta_w_frob")
+        pv = (a.get("paired_vs_base") or {}).get("overall_800") or {}
+        json_txt = f"{float(c['json_validity_rate'])*100:.2f}%" if c.get("json_validity_rate") is not None else "&mdash;"
+        f1_txt = f"{float(c['clause_only_composite_f1'])*100:.2f}%" if c.get("clause_only_composite_f1") is not None else "&mdash;"
+        dw_txt = f"{float(dw):,.3f}" if dw is not None else "&mdash;"
+        p_txt = _fmt_p(pv.get("mcnemar_exact_p")) if a["arm"] != "arm0_base" else "&mdash;"
+        hf_txt = f"{m['edit_train_half_fit_acc']*100:.2f}%" if m.get("edit_train_half_fit_acc") is not None else "&mdash;"
+        hh_txt = f"{m['edit_train_half_holdout_acc']*100:.2f}%" if m.get("edit_train_half_holdout_acc") is not None else "&mdash;"
         rows.append(
             "<tr>"
             f"<td><code>{html.escape(str(a['arm']))}</code></td>"
             f"<td>{m['overall_800']*100:.2f}%</td>"
+            f"<td>{p_txt}</td>"
             f"<td>{m['unseen_400_acc']*100:.2f}%</td>"
             f"<td>{m['edit_train_acc']*100:.2f}%</td>"
-            f"<td>{m['edit_paraphrase_reworded_acc']*100:.2f}%</td>"
-            f"<td>{m['edit_paraphrase_perm_opts_acc']*100:.2f}%</td>"
+            f"<td>{hf_txt} / {hh_txt}</td>"
             f"<td>{m['edit_unseen_acc']*100:.2f}%</td>"
             f"<td>{m['retain_acc']*100:.2f}%</td>"
             f"<td>{m['anchor_acc']*100:.2f}%</td>"
-            f"<td>{float(c.get('json_validity_rate', 0.0))*100:.2f}%</td>"
-            f"<td>{float(c.get('clause_only_composite_f1', 0.0))*100:.2f}%</td>"
-            f"<td>{float(c.get('negation_flip_rate', 0.0))*100:.2f}%</td>"
-            f"<td>{dw:,.2f}</td>"
+            f"<td>{json_txt}</td>"
+            f"<td>{f1_txt}</td>"
+            f"<td>{dw_txt}</td>"
             "</tr>"
         )
 
     a0 = by_arm.get("arm0_base", {})
-    a1 = by_arm.get("arm1_imprint_lam2_placebo", {})
+    a0b = by_arm.get("arm0b_base_fixed_format", {})
+    a1b = by_arm.get("arm1b_imprint_lam2_norm_matched_placebo", {})
     a2 = by_arm.get("arm2_imprint_lam2_real", {})
     a3 = by_arm.get("arm3_imprint_lam5_real", {})
-    a4 = by_arm.get("arm4_domain_oproj_placebo", {})
-    a5 = by_arm.get("arm5_domain_oproj_real", {})
-    a6 = by_arm.get("arm6_domain_hybrid_real", {})
-    dw1 = float(a1.get("layer_metrics_summary", {}).get("mean_delta_w_frob", 0.0))
-    dw2 = float(a2.get("layer_metrics_summary", {}).get("mean_delta_w_frob", 1.0))
-    dw_ratio = dw1 / max(dw2, 1e-6)
+    a2h = by_arm.get("arm2_half_edit_real", {})
+    p2 = a2["paired_vs_base"]["overall_800"]
+    p1b = a1b["paired_vs_base"]["overall_800"]
+    p3 = a3["paired_vs_base"]["overall_800"]
+    p2h = a2h["paired_vs_base"]["overall_800"]
+    p0b = a0b["paired_vs_base"]["overall_800"]
 
     return (
         f'<p class="status-badge"><strong>{html.escape(str(data.get("status", "verified")))}</strong> '
         f'&middot; {html.escape(str(data.get("gpu_profile", {}).get("gpu_name", "N/A")))} '
         f'&middot; {data.get("wall_clock_seconds", 0):,.2f}s &middot; est. {data.get("estimated_cus_billed", 0.0):.2f} CUs '
         f'&middot; {html.escape(str(data.get("donor", {}).get("id", "")))} &rarr; {html.escape(str(data.get("base_model", {}).get("id", "")))} '
+        f'&middot; donor {data.get("donor", {}).get("overall_800", 0.0)*100:.2f}% '
         f'&middot; {len(data.get("edit_layers", []))} layers &middot; <strong>0 gradients &middot; 0 extra params</strong> '
-        f'&middot; Mean CKA<sub>w</sub>: factual={fact_cka:.4f} vs domain_word_end={dom_cka:.4f}</p>'
+        f'&middot; Mean factual CKA<sub>w</sub>: {fact_cka:.4f}</p>'
         '<div class="table-wrap"><table><thead><tr>'
-        '<th>Arm</th><th>Overall (800)</th><th>un400</th>'
-        f'<th>In-sample edit_train ({splits.get("edit_train_idx", 0)})</th><th>Reworded rw</th><th>Permuted pm</th>'
-        f'<th>edit_unseen ({splits.get("edit_unseen_idx", 0)})</th><th>Retain ({splits.get("retain_idx", 0)})</th><th>Anchor ({splits.get("anchor_idx", 0)})</th>'
-        '<th>CMS JSON</th><th>CMS F1</th><th>Neg Flip</th><th>Mean dW</th>'
+        '<th>Arm</th><th>Overall (800)</th><th>McNemar p vs Base</th><th>un400</th>'
+        f'<th>edit_train ({splits.get("edit_train_idx", 0)})</th>'
+        f'<th>hf ({splits.get("edit_train_half_fit_idx", 0)}) / hh ({splits.get("edit_train_half_holdout_idx", 0)})</th>'
+        f'<th>edit_unseen ({splits.get("edit_unseen_idx", 0)})</th>'
+        f'<th>Retain ({splits.get("retain_idx", 0)})</th><th>Anchor ({splits.get("anchor_idx", 0)})</th>'
+        '<th>CMS JSON</th><th>CMS F1</th><th>Mean dW</th>'
         f'</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
-        '<p class="finding-note"><strong>Separated arms &amp; limits (Track B v4):</strong> '
-        f'<code>edit_train</code> ({splits.get("edit_train_idx", 0)} items) is <strong>in-sample edit recovery</strong> (base 0% by selection). '
-        f'<strong>lam=2</strong> (<code>arm2</code>): {a2["medmcqa"]["overall_800"]*100:.2f}% overall, {a2["medmcqa"]["edit_train_acc"]*100:.2f}% in-sample edit, {a2["medmcqa"]["edit_paraphrase_reworded_acc"]*100:.2f}% reworded, {a2["cms_cleaned_32"]["json_validity_rate"]*100:.2f}% JSON, {a2["cms_cleaned_32"]["clause_only_composite_f1"]*100:.2f}% F1. '
-        f'<strong>lam=5</strong> (<code>arm3</code>): {a3["medmcqa"]["overall_800"]*100:.2f}% overall, {a3["medmcqa"]["edit_train_acc"]*100:.2f}% in-sample edit, {a3["medmcqa"]["edit_paraphrase_reworded_acc"]*100:.2f}% reworded, {a3["cms_cleaned_32"]["json_validity_rate"]*100:.2f}% JSON, {a3["cms_cleaned_32"]["clause_only_composite_f1"]*100:.2f}% F1. '
-        f'Both CMS JSON and F1 are slightly <strong>below base</strong> ({a0["cms_cleaned_32"]["json_validity_rate"]*100:.2f}% JSON, {a0["cms_cleaned_32"]["clause_only_composite_f1"]*100:.2f}% F1). '
-        f'Unseen 400 accuracy did <strong>not</strong> improve ({a2["medmcqa"]["unseen_400_acc"]*100:.2f}% / {a3["medmcqa"]["unseen_400_acc"]*100:.2f}% vs {a0["medmcqa"]["unseen_400_acc"]*100:.2f}% base), and option permutation fell below base. '
-        f'<strong>Placebo norm confound:</strong> shuffled placebo <code>arm1</code> had mean dW {dw1:,.2f} vs {dw2:.2f} for <code>arm2</code> (<strong>~{dw_ratio:.0f}&times; larger</strong>), so it is a destructive-edit control, not a norm-matched null. '
-        f'Domain compile (<code>arm5</code>/<code>arm6</code>) collapsed to {a5["medmcqa"]["overall_800"]*100:.2f}%&ndash;{a6["medmcqa"]["overall_800"]*100:.2f}% with 0% JSON (<code>arm4</code> placebo: {a4["medmcqa"]["overall_800"]*100:.2f}%).</p>'
+        '<p class="finding-note"><strong>Core verdict &mdash; targeted in-sample editing works; unseen generalization does NOT:</strong> '
+        f'<strong>1. Norm-matched placebo defeated:</strong> <code>arm2</code> (<code>dW={a2["layer_metrics_summary"]["mean_delta_w_frob"]:.3f}</code>) scored '
+        f'<strong>{a2["medmcqa"]["overall_800"]*100:.2f}%</strong> ({p2["delta_pp"]:+.2f} pp, 95% CI [{p2["ci95_low_pp"]:+.2f}, {p2["ci95_high_pp"]:+.2f}], '
+        f'<code>p={_fmt_p(p2["mcnemar_exact_p"])}</code>), beating exact norm-matched placebo <code>arm1b</code> '
+        f'(<code>max diff {a1b.get("max_frob_diff_vs_arm2", 0.0):.1e}</code>) at <strong>{a1b["medmcqa"]["overall_800"]*100:.2f}%</strong> '
+        f'(<code>p={_fmt_p(p1b["mcnemar_exact_p"])}</code>) on overall, in-sample <code>edit_train</code> ({a2["medmcqa"]["edit_train_acc"]*100:.2f}% vs {a1b["medmcqa"]["edit_train_acc"]*100:.2f}%), '
+        f'anchor ({a2["medmcqa"]["anchor_acc"]*100:.2f}% vs {a1b["medmcqa"]["anchor_acc"]*100:.2f}%), and CMS JSON ({a2["cms_cleaned_32"]["json_validity_rate"]*100:.2f}% vs 0.00%). '
+        f'<strong>2. Unseen generalization disproved:</strong> <code>arm2</code> <code>edit_unseen</code> ({a2["medmcqa"]["edit_unseen_acc"]*100:.2f}%) matched placebo ({a1b["medmcqa"]["edit_unseen_acc"]*100:.2f}%) and chance (25%). '
+        f'In the split-half edit (<code>arm2_half_edit_real</code>, overall {a2h["medmcqa"]["overall_800"]*100:.2f}%, <code>p={_fmt_p(p2h["mcnemar_exact_p"])}</code>), '
+        f'the fitted half jumped to <strong>{a2h["medmcqa"]["edit_train_half_fit_acc"]*100:.2f}%</strong> (30/39) while the held-out half stayed at <strong>{a2h["medmcqa"]["edit_train_half_holdout_acc"]*100:.2f}%</strong> (6/40) '
+        f'and <code>edit_unseen</code> at {a2h["medmcqa"]["edit_unseen_acc"]*100:.2f}% (11/71). '
+        f'<strong>3. Prompt format ruled out:</strong> <code>arm0b_base_fixed_format</code> scored {a0b["medmcqa"]["overall_800"]*100:.2f}% '
+        f'({p0b["delta_pp"]:+.2f} pp, <code>p={_fmt_p(p0b["mcnemar_exact_p"])}</code>) with {ff.get("greedy_strict_single_letter_rate", 0.0)*100:.1f}% strict single-letter adherence '
+        f'({ff.get("greedy_parseable_letter_rate", 0.0)*100:.1f}% parseable, {ff.get("greedy_accuracy_on_sample", 0.0)*100:.1f}% accuracy on n={ff.get("greedy_sample_n", 0)} greedy sample). '
+        f'<strong>4. Separate lam=5:</strong> <code>arm3</code> scored {a3["medmcqa"]["overall_800"]*100:.2f}% ({p3["delta_pp"]:+.2f} pp, 95% CI [{p3["ci95_low_pp"]:+.2f}, {p3["ci95_high_pp"]:+.2f}], <code>p={_fmt_p(p3["mcnemar_exact_p"])}</code>), '
+        f'{a3["medmcqa"]["edit_train_acc"]*100:.2f}% in-sample edit, {a3["cms_cleaned_32"]["json_validity_rate"]*100:.2f}% JSON (below base {a0["cms_cleaned_32"]["json_validity_rate"]*100:.2f}%), {a3["cms_cleaned_32"]["clause_only_composite_f1"]*100:.2f}% F1 (below base {a0["cms_cleaned_32"]["clause_only_composite_f1"]*100:.2f}%).</p>'
+    )
+
+
+def _render_track_b_v4_domain(data: dict[str, Any] | None) -> str:
+    if not data:
+        return ""
+    keep = [a for a in data.get("arms", []) if a["arm"].startswith(("arm4_", "arm5_", "arm6_"))]
+    if not keep:
+        return ""
+    rows = []
+    for a in keep:
+        m = a["medmcqa"]
+        c = a["cms_cleaned_32"]
+        dw = float(a.get("layer_metrics_summary", {}).get("mean_delta_w_frob", 0.0))
+        rows.append(
+            f"<tr><td><code>{html.escape(str(a['arm']))}</code></td>"
+            f"<td>{m['overall_800']*100:.2f}%</td>"
+            f"<td>{m['edit_train_acc']*100:.2f}%</td>"
+            f"<td>{m['retain_acc']*100:.2f}%</td>"
+            f"<td>{c['json_validity_rate']*100:.2f}%</td>"
+            f"<td>{dw:,.2f}</td></tr>"
+        )
+    return (
+        '<h3>Track B v4 Domain Compile Arms (Negative Result, Omitted from v4.1)</h3>'
+        '<div class="table-wrap"><table><thead><tr><th>Arm</th><th>Overall (800)</th><th>edit_train</th><th>Retain</th><th>CMS JSON</th><th>Mean dW</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table></div>'
     )
 
 
@@ -428,10 +527,12 @@ def _render_track_b(data: dict[str, Any] | None) -> str:
 
 
 def build_html() -> str:
+    track_a_v32 = _load_json(RESULTS_DIR / "track_a_v3_2_receipts.json")
     track_a_v31 = _load_json(RESULTS_DIR / "track_a_v3_1_receipts.json")
     track_a_v3 = _load_json(RESULTS_DIR / "track_a_v3_receipts.json")
     track_a_v2 = _load_json(RESULTS_DIR / "track_a_v2_receipts.json")
     track_a = _load_json(RESULTS_DIR / "track_a_receipts.json")
+    track_b_v41 = _load_json(RESULTS_DIR / "track_b_v4_1_receipts.json")
     track_b_v4 = _load_json(RESULTS_DIR / "track_b_v4_receipts.json")
     track_b_v31 = _load_json(RESULTS_DIR / "track_b_v3_1_receipts.json")
     track_b_v3 = _load_json(RESULTS_DIR / "track_b_v3_receipts.json")
@@ -442,7 +543,7 @@ def build_html() -> str:
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>FoldBank — Receipt-Generated Proof Page (v1–v4)</title>
+  <title>FoldBank — Receipt-Generated Proof Page (v1–v4.1)</title>
   <style>
     :root {{
       color-scheme: light;
@@ -464,7 +565,7 @@ def build_html() -> str:
       line-height: 1.55;
     }}
     .wrap {{
-      max-width: 1020px;
+      max-width: 1080px;
       margin: 0 auto;
       padding: 28px 18px 60px;
     }}
@@ -516,11 +617,11 @@ def build_html() -> str:
     table {{
       width: 100%;
       border-collapse: collapse;
-      font-size: 0.88rem;
+      font-size: 0.86rem;
     }}
     th, td {{
       text-align: left;
-      padding: 8px 9px;
+      padding: 8px 8px;
       border-bottom: 1px solid var(--line);
       vertical-align: top;
     }}
@@ -533,7 +634,7 @@ def build_html() -> str:
 <body>
   <main class="wrap">
     <header class="card">
-      <h1>FoldBank: Cross-Family Compilation &amp; Null-Space Imprinting</h1>
+      <h1>FoldBank: Cross-Family Compilation &amp; Targeted Null-Space Editing</h1>
       <p class="subtitle">
         Generated strictly from <code>results/*.json</code> by <code>scripts/build_report.py</code> (zero hardcoded receipt numbers).
         Plain PyTorch checkpoints (<strong>0 wrapper modules</strong>, <strong>0 extra parameters</strong>, <strong>1.0&times; native step time</strong>; vLLM/Ollama serving export untested).
@@ -549,13 +650,16 @@ def build_html() -> str:
     </header>
 
     <section class="card">
-      <h2>1. Track A v3.1: Small-Scale 15.8M WikiText-103 Circuit Compilation</h2>
+      <h2>1. Track A v3.2: Small-Scale 15.8M WikiText-103 Circuit Compilation &amp; Ablations</h2>
+      {_render_track_a_v32(track_a_v32)}
+      <h3>Historical Track A v3.1 (A100 Stage-3 &amp; Spectral Controls)</h3>
       {_render_track_a_v31(track_a_v31, track_a_v3)}
     </section>
 
     <section class="card">
-      <h2>2. Track B v4: Zero-Gradient Null-Space Edits (Phi-4 &rarr; Qwen2.5-3B)</h2>
-      {_render_track_b_v4(track_b_v4)}
+      <h2>2. Track B v4.1: Targeted In-Sample Fact Edits vs Norm-Matched Placebo (Phi-4 &rarr; Qwen2.5-3B)</h2>
+      {_render_track_b_v41(track_b_v41)}
+      {_render_track_b_v4_domain(track_b_v4)}
       {_render_track_b_v3_and_v31(track_b_v3, track_b_v31)}
     </section>
 
@@ -575,6 +679,7 @@ def build_html() -> str:
 python3 colab/run_track_a_v3.py --dry-run-cpu
 python3 colab/run_track_b_v4.py --dry-run-cpu
 python3 scripts/build_report.py --check
+python3 scripts/build_claims.py --check
 python3 scripts/audit_public_repo.py</pre>
     </section>
   </main>

@@ -20,7 +20,7 @@ def build_bundle() -> bytes:
         for p in sorted(REPO_ROOT.rglob("*")):
             if not p.is_file():
                 continue
-            if any(part in {".git", ".venv", "dist", "__pycache__", "results"} for part in p.parts):
+            if any(part in {".git", ".venv", "dist", "__pycache__", "results", "logs", "docs"} for part in p.parts):
                 continue
             if p.name in {"colab_v2_status.md", "colab_launch_status.md"}:
                 continue
@@ -85,6 +85,8 @@ try:
 
     if RESULTS_DIR.exists():
         with zipfile.ZipFile(OUT_ZIP, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            if LOG_PATH.exists():
+                zf.write(LOG_PATH, 'run.log')
             for item in sorted(RESULTS_DIR.rglob('*')):
                 if item.is_file():
                     zf.write(item, item.relative_to(RESULTS_DIR))
@@ -293,6 +295,43 @@ def main() -> int:
     out_b_v4 = DIST_DIR / "track_b_v4_selfcontained.ipynb"
     out_b_v4.write_text(json.dumps(nb_b_v4, indent=2), encoding="utf-8")
 
+    nb_a_v3_2 = _make_notebook(
+        title="FoldBank Track A v3.2 (Stage/Donor Ablations + Full Val Checkpoints + Stop-at-800)",
+        description="Runs Track A v3.2 on A100: WikiText-103 validation split for milestone/crossing checks, Stage-1-only, Stage-2-only, 4-fam Stage 1+2, 3-fam Stage 1+2 (no SmolLM2), single-donor Stage 1+2 (Qwen2.5-0.5B), 2nd compile seed (43), standalone stop-at-800 wall-clock run, and explicit compile-time receipts.",
+        bundle_b64=b64,
+        runner_cmd=[
+            "/content/foldbank/colab/run_track_a_v3.py",
+            "--work-dir",
+            "/content/foldbank_work",
+            "--ablate-stages",
+            "--full-test-checkpoints",
+            "--stop-at-step",
+            "800",
+            "--no-mount",
+            "--no-unassign",
+        ],
+        out_zip="/content/track_a_v3_2_results.zip",
+    )
+    out_a_v3_2 = DIST_DIR / "track_a_v3_2_selfcontained.ipynb"
+    out_a_v3_2.write_text(json.dumps(nb_a_v3_2, indent=2), encoding="utf-8")
+
+    nb_b_v4_1 = _make_notebook(
+        title="FoldBank Track B v4.1 (Fixed-Format Baseline + Norm-Matched Placebo + McNemar/CI)",
+        description="Runs Track B v4.1 on A100: untouched Qwen2.5-3B fixed-format chat baseline + greedy audit, norm-matched shuffled placebo matching arm2 Frobenius dW per layer, 50/50 half-edit holdout split, per-item MedMCQA predictions, and exact McNemar p-values + bootstrap 95% CIs.",
+        bundle_b64=b64,
+        runner_cmd=[
+            "/content/foldbank/colab/run_track_b_v4.py",
+            "--work-dir",
+            "/content/foldbank_work",
+            "--v4-1",
+            "--no-mount",
+            "--no-unassign",
+        ],
+        out_zip="/content/track_b_v4_1_results.zip",
+    )
+    out_b_v4_1 = DIST_DIR / "track_b_v4_1_selfcontained.ipynb"
+    out_b_v4_1.write_text(json.dumps(nb_b_v4_1, indent=2), encoding="utf-8")
+
     print(f"Built {BUNDLE_PATH} ({len(raw_zip)} bytes)")
     print(f"Built {out_a} ({out_a.stat().st_size} bytes)")
     print(f"Built {out_b} ({out_b.stat().st_size} bytes)")
@@ -303,6 +342,8 @@ def main() -> int:
     print(f"Built {out_a_v3_1} ({out_a_v3_1.stat().st_size} bytes)")
     print(f"Built {out_b_v3_1} ({out_b_v3_1.stat().st_size} bytes)")
     print(f"Built {out_b_v4} ({out_b_v4.stat().st_size} bytes)")
+    print(f"Built {out_a_v3_2} ({out_a_v3_2.stat().st_size} bytes)")
+    print(f"Built {out_b_v4_1} ({out_b_v4_1.stat().st_size} bytes)")
     return 0
 
 

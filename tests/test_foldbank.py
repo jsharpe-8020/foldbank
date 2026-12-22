@@ -662,6 +662,30 @@ class TestFoldBank(unittest.TestCase):
         )
         self.assertEqual(clm.returncode, 0, clm.stderr + clm.stdout)
 
+    def test_single_donor_gcca_and_paired_mcnemar_norm_match(self) -> None:
+        from colab.run_track_b_v4 import compute_paired_stats
+        from foldbank.compile_v3 import solve_maxvar_gcca
+
+        torch.manual_seed(11)
+        g, projs, diag = solve_maxvar_gcca([torch.randn(80, 32)], target_dim=16)
+        self.assertEqual(tuple(g.shape), (80, 16))
+        self.assertEqual(len(projs), 1)
+        self.assertEqual(diag["num_donors"], 1)
+
+        # Identical vectors -> p=1.0, delta=0.0
+        same = compute_paired_stats([True, False, True], [True, False, True], n_boot=300)
+        self.assertEqual(same["mcnemar_exact_p"], 1.0)
+        self.assertEqual(same["delta_pp"], 0.0)
+
+        # Strong discordant win (10 arm-only, 0 base-only) -> p = 2/1024 = 0.001953125
+        a = [True] * 10 + [False] * 2
+        b = [False] * 10 + [False] * 2
+        win = compute_paired_stats(a, b, n_boot=500)
+        self.assertEqual(win["b_arm_only"], 10)
+        self.assertEqual(win["c_base_only"], 0)
+        self.assertAlmostEqual(win["mcnemar_exact_p"], 2.0 / 1024.0, places=6)
+        self.assertGreater(win["ci95_low_pp"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
